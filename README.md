@@ -6,7 +6,7 @@
 
 Back up a bot in one click. Move a prompt between assistants or between platforms. Review every change before it touches the page.
 
-![Version](https://img.shields.io/badge/version-4.2.1-1a1a1a)
+![Version](https://img.shields.io/badge/version-5.9.2-1a1a1a)
 ![Chrome](https://img.shields.io/badge/Chrome-Manifest%20V3-1a1a1a)
 ![Privacy](https://img.shields.io/badge/data-never%20leaves%20your%20browser-1a1a1a)
 ![License](https://img.shields.io/badge/license-MIT-1a1a1a)
@@ -18,6 +18,18 @@ Back up a bot in one click. Move a prompt between assistants or between platform
 <p align="center">
   <img src="docs/promptport-hero.png" alt="The PromptPort v4 panel: export in one click (including the Magic Port full-bot export), review every change before import, undo anytime, find &amp; replace across the whole bot, and Magic Port migration with a consent check" width="100%">
 </p>
+
+---
+
+## What's new in v5
+
+- **Toolbar switches (5.8):** click the PromptPort icon for one main ON/OFF switch and one switch per tool (Main Prompt, Post Call Analysis, Magic Port, Call recording). OFF by default; the icon shows an OFF badge while it is off.
+- **Magic Port webhooks (5.9):** the 5-field greenbot callback is mapped to the 2-field voicebot webhook however it is written (http/https, any case, trailing "/", query kept). Duplicate addresses are added once.
+- **Two tabs (5.5–5.9):** each tab keeps its own imports and progress; two tabs can't migrate onto the same bot, and Migrate stays ready for a retry.
+- **Background tabs (5.5):** keys imports, Remove all and Replace keep going when you switch tabs.
+- **Faster keys import (5.5–5.6):** keys are added grouped by type, with no fixed waits — about twice as fast.
+
+Full details: [`extension/CHANGELOG.md`](extension/CHANGELOG.md).
 
 ---
 
@@ -38,7 +50,7 @@ Prompt teams end up copy-pasting between tabs, losing formatting, breaking varia
 | **5-field dashboard** | Assistant pages of the supported 5-field dashboard | 5 sections: First Message, Objective, Response Guidelines, Conversation Script, FAQs |
 | **2-field dashboard** | Voice-agent pages of the supported 2-field dashboard (production and QA) — both the original tabbed layout and the redesigned sidebar layout, detected automatically | 2 prompt fields: First Message, Main Prompt. With Magic Port also: custom variables, language & voice, models, call settings, custom analysis, pre-call and on-call tools and event subscriptions |
 
-The extension only activates on these two sites. It has no access to any other page.
+Since v5, two optional tools also run on two more sites: **Post Call Analysis** keys export / import on the supported voice-bot template pages, and **Call recording** download on the supported calls pages. The extension only activates on the sites listed in `manifest.json`. It has no access to any other page.
 
 ---
 
@@ -137,13 +149,14 @@ flowchart LR
 
 PromptPort is a standard Chrome (Manifest V3) extension. It should also load in other Chromium browsers such as Edge and Brave (tested on Chrome).
 
-1. Download `PromptPort-v4.2.1.zip` from [**Releases**](../../releases/latest) and unzip it into a folder you'll keep.
+1. Download `PromptPort-v5.9.2.zip` from [**Releases**](../../releases/latest) and unzip it into a folder you'll keep.
    *(Or clone this repository and use the `extension` folder.)*
 2. Open `chrome://extensions` and switch on **Developer mode** (top right).
 3. Click **Load unpacked** and select the unzipped folder (the one containing `manifest.json`).
-4. Open an assistant on the 5-field dashboard, or a voice agent on the 2-field dashboard. The PromptPort button appears in the bottom-right corner.
+4. Click the PromptPort icon in the Chrome toolbar and turn on the main switch and the tools you want. **Everything is OFF after install and after each update.**
+5. Open an assistant on the 5-field dashboard, or a voice agent on the 2-field dashboard. The PromptPort button appears in the bottom-right corner.
 
-> **Already have an older PromptPort installed?** This version is listed as *PromptPort 4.2*, its button carries a small tag with the full version (for example "v4.2.1"), and it runs in its own page container, so it can sit next to an older copy without either one interfering.
+> **Already have an older PromptPort installed?** This version is listed as *PromptPort 5.9*, its button carries a small tag with the full version (for example "v5.9.2"), and it runs in its own page container, so it can sit next to an older copy without either one interfering.
 
 > **Work laptop with managed extensions?** Ask your IT admin to allow the extension. The [permissions](#permissions) section below is written for them.
 
@@ -229,7 +242,8 @@ Writing files by hand? A line break you type stays a line break, and `@{{variabl
 
 | Permission | Why it's needed |
 | --- | --- |
-| `clipboardRead`, `clipboardWrite` | Copies each section exactly as the site's editor formats it (variables, tables, lists). Your clipboard is put back afterwards. |
+| `clipboardWrite` | Copies each section exactly as the site's editor formats it (variables, tables, lists). |
+| `storage` | Keeps the toolbar ON/OFF switches on this computer only (`chrome.storage.local`). Nothing is synced or sent anywhere. |
 | Host access to the supported dashboards (listed in `manifest.json`) | The only sites the extension runs on. A QA host is included so a migration can be rehearsed before touching production. |
 
 On the 5-field dashboard, a small page script notices the assistant data the dashboard already loads, which helps name your ZIP files. It only ever repeats read-only requests, never a save.
