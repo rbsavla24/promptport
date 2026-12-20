@@ -1,78 +1,47 @@
-/* popup.js — toolbar popup UI. Talks to the active tab's content script. */
+/* popup.js — toolbar popup: the main switch and one switch per tool (v5.9.2). */
 (function () {
   "use strict";
+  var S = window.PPSettings;
+  var TOOLS = ["prompt", "keys", "magic", "audio"];
+  var BOT = ["prompt", "keys", "magic"];
+  function $(id) { return document.getElementById(id); }
+  var st = S.all(), loaded = false;
 
-  var statusEl = document.getElementById("status");
-  var listEl = document.getElementById("list");
-  var dlBtn = document.getElementById("dl");
+  try { $("ver").textContent = "v" + chrome.runtime.getManifest().version; } catch (e) {}
 
-  function activeTab(cb) {
-    chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
-      cb(tabs && tabs[0]);
-    });
+  function set(btn, v) { btn.setAttribute("aria-checked", v ? "true" : "false"); btn.disabled = !loaded; }
+  function draw() {
+    set($("sw-on"), st.on);
+    $("state").textContent = st.on ? "ON" : "OFF";
+    $("off").hidden = st.on;
+    $("tools").hidden = !st.on;
+    TOOLS.forEach(function (k) { set($("sw-" + k), st[k]); });
+    var n = BOT.filter(function (k) { return st[k]; }).length;
+    set($("sw-all"), n === BOT.length);
+    $("d-all").textContent = n === BOT.length || n === 0 ? "All three bot tools" : n + " of 3 bot tools on";
+    if (loaded) $("tools").removeAttribute("aria-busy");
+  }
+  var NAMES = { on: "PromptPort", prompt: "Main Prompt", keys: "Post Call Analysis", magic: "Magic Port", audio: "Call recording" };
+  function say(t) { var l = $("live"); l.textContent = ""; setTimeout(function () { l.textContent = t; }, 50); }
+  // Nothing is saved before the stored switches are read (else the defaults
+  // could overwrite them); a failed save redraws what is really stored.
+  function save() {
+    if (!loaded) return;
+    S.save(st, function (err) { if (err) { st = S.all(); draw(); say("Couldn't save. Try again."); } });
+    draw();
   }
 
-  // A supported dashboard page? (addresses come from manifest.json via host.js)
-  function onSupportedPage(tab) {
-    return !!(tab && tab.url && window.PPHost && window.PPHost.layoutOfUrl(tab.url));
-  }
-
-  function send(tabId, msg, cb) {
-    chrome.tabs.sendMessage(tabId, msg, function (resp) {
-      if (chrome.runtime.lastError) { cb(null); return; }
-      cb(resp);
-    });
-  }
-
-  function renderList(sections) {
-    listEl.innerHTML = "";
-    var anyFound = false;
-    sections.forEach(function (s) {
-      if (s.found) anyFound = true;
-      var li = document.createElement("li");
-      var dot = document.createElement("span");
-      dot.className = "dot " + (s.found ? "ok" : "no");
-      dot.textContent = s.found ? "✓" : "—";
-      var name = document.createElement("span");
-      name.textContent = s.title;
-      var meta = document.createElement("span");
-      meta.className = "meta";
-      meta.textContent = s.found ? "on page" : "collapsed?";
-      li.appendChild(dot); li.appendChild(name); li.appendChild(meta);
-      listEl.appendChild(li);
-    });
-    dlBtn.disabled = false; // opens the on-page exporter; collapsed buckets are expanded there
-    statusEl.textContent = anyFound
-      ? "Click below to open the exporter on the page."
-      : "Some sections may be collapsed — the exporter will open them.";
-  }
-
-  function refresh() {
-    activeTab(function (tab) {
-      if (!onSupportedPage(tab)) {
-        statusEl.textContent = "Open a supported prompt page to use this.";
-        dlBtn.disabled = true;
-        return;
-      }
-      send(tab.id, { type: "get-status" }, function (resp) {
-        if (!resp) {
-          statusEl.textContent = "Couldn't reach the page. Reload it and try again.";
-          dlBtn.disabled = true;
-          return;
-        }
-        renderList(resp.sections || []);
-      });
-    });
-  }
-
-  dlBtn.addEventListener("click", function () {
-    activeTab(function (tab) {
-      if (!onSupportedPage(tab)) return;
-      // Copying must happen under a real page click, so open the on-page panel
-      // and let the user press Download there (guarantees a genuine copy).
-      send(tab.id, { type: "open-panel" }, function () { window.close(); });
-    });
+  $("sw-on").addEventListener("click", function () { st.on = !st.on; save(); say("PromptPort " + (st.on ? "on" : "off")); });
+  $("sw-all").addEventListener("click", function () {
+    var v = !BOT.every(function (k) { return st[k]; });
+    BOT.forEach(function (k) { st[k] = v; });
+    save(); say("All 3 bot tools " + (v ? "on" : "off"));
+  });
+  TOOLS.forEach(function (k) {
+    $("sw-" + k).addEventListener("click", function () { st[k] = !st[k]; save(); say(NAMES[k] + " " + (st[k] ? "on" : "off")); });
   });
 
-  refresh();
+  S.ready.then(function () { loaded = true; st = S.all(); draw(); });
+  S.onChange(function () { if (loaded) { st = S.all(); draw(); say("Switches changed in another window"); } });   // changed in another window
+  draw();
 })();

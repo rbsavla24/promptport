@@ -8,7 +8,13 @@
  * Their web addresses live in ONE place only: manifest.json. content_scripts
  * entry [1] lists the 5-field dashboard's addresses and entry [2] the 2-field
  * dashboard's. This file reads those match patterns at run time, so no
- * address is repeated anywhere in the code.
+ * host name is repeated anywhere in the code.
+ *
+ * The manifest injects on the WHOLE host (so in-app navigation into the bot
+ * editor from another part of the panel still has the scripts). Where on that
+ * host the dashboard app itself lives is decided here at run time (APP_PATH):
+ * the 5-field dashboard is /dashboard on its host, the 2-field one the
+ * /voicebot/ app of its panel host.
  */
 (function () {
   "use strict";
@@ -23,13 +29,24 @@
       url: new RegExp("^" + (m[1] === "*" ? "https?" : m[1]) + ":\\/\\/" + host + "(?::\\d+)?" + esc(m[3]).replace(/\\\*/g, ".*").replace(/\*/g, ".*") + "$", "i")
     };
   }
+  // The part of a layout's host that is the dashboard app (null = all of it).
+  // "poc": the Voicebot POC admin (2-field: Opening line + Persona prompt),
+  // only its template editor — an existing template or a new one.
+  var APP_PATH = { dash5: /^\/dashboard(?:\/|$)/i, dash2: /^\/voicebot(?:\/|$)/i,
+    poc: /^\/admin\/templates\/(?:new|[^\/]+\/edit)\/?$/i };
+  function pathOf(url) {
+    try { return new URL(String(url)).pathname; } catch (e) { return ""; }
+  }
   var cache = null;
   function lists() {
     if (cache) return cache;
     var cs = [];
     try { cs = (chrome.runtime.getManifest().content_scripts) || []; } catch (e) {}
     var pick = function (i) { return ((cs[i] && cs[i].matches) || []).map(parse).filter(Boolean); };
-    cache = { dash5: pick(1), dash2: pick(2) };
+    // the POC sites: the content_scripts entry that loads template-keys.js
+    var pocAt = -1;
+    cs.forEach(function (c, i) { if (pocAt === -1 && c && (c.js || []).indexOf("template-keys.js") !== -1) pocAt = i; });
+    cache = { dash5: pick(1), dash2: pick(2), poc: pocAt === -1 ? [] : pick(pocAt) };
     return cache;
   }
   function any(list, key, value) { return list.some(function (p) { return p[key].test(value); }); }
@@ -37,16 +54,28 @@
   function layout(hostname) {
     var h = String(hostname != null ? hostname : (typeof location !== "undefined" ? location.hostname : "") || "");
     var L = lists();
+    if (any(L.poc, "host", h)) return "poc";
     if (any(L.dash2, "host", h)) return "dash2";
     if (any(L.dash5, "host", h)) return "dash5";
     return "";
   }
-  // Toolbar popup: by full address, exactly as Chrome injects the content scripts.
-  function layoutOfUrl(url) {
-    var u = String(url || ""), L = lists();
-    if (any(L.dash2, "url", u)) return "dash2";
-    if (any(L.dash5, "url", u)) return "dash5";
-    return "";
+  // Is this path (default: the current page's) inside the dashboard app of
+  // the layout? Re-check on in-app navigation; the scripts stay loaded.
+  function inApp(path, lay) {
+    var l = lay != null ? lay : layout();
+    if (!l) return false;
+    var re = APP_PATH[l];
+    var p = String(path != null ? path : (typeof location !== "undefined" ? location.pathname : "") || "");
+    return !re || re.test(p);
   }
-  window.PPHost = { layout: layout, layoutOfUrl: layoutOfUrl };
+  // Toolbar popup: by full address — the manifest's host match plus the app
+  // path, the same rule the page itself applies (inApp).
+  function layoutOfUrl(url) {
+    var u = String(url || ""), L = lists(), l = "";
+    if (any(L.poc, "url", u)) l = "poc";
+    else if (any(L.dash2, "url", u)) l = "dash2";
+    else if (any(L.dash5, "url", u)) l = "dash5";
+    return l && inApp(pathOf(u), l) ? l : "";
+  }
+  window.PPHost = { layout: layout, layoutOfUrl: layoutOfUrl, inApp: inApp };
 })();

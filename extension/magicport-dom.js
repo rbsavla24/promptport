@@ -8,10 +8,8 @@
  *                                .click() does NOT open React/Radix dropdowns).
  *   selectSingleOption(text)   - single-select (non-modal): same event sequence
  *                                on the option row (e.g. key Type -> Number).
- *   selectMenuByKeyboard(..)   - multiselect inside a MODAL (e.g. Events): a
- *                                pointerdown on a portaled option closes the
- *                                dialog, so selection is done by KEYBOARD
- *                                (focus combo -> ArrowDown -> Enter). Portal-safe.
+ *   selectMenuByClick(..)      - multiselect (e.g. old-UI Events): open once,
+ *                                click each wanted option, read the chips back.
  *   setReactInput(el, value)   - React-controlled input write (native setter).
  *   findSectionSave(companion) - the CORRECT Save button: the section Save sits
  *                                with a section companion (e.g. "Test Analysis");
@@ -26,7 +24,28 @@
 (function () {
   "use strict";
 
-  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function sleep(ms) {
+    // Background tabs stretch setTimeout to 1 s+ (and to 1 min after 5 min),
+    // which made an import look paused until the tab came back to front.
+    // In a hidden tab, short waits run on MessageChannel ticks, which Chrome
+    // does not throttle; a visible tab keeps the plain timer.
+    ms = Math.max(0, +ms || 0);
+    var hidden = false;
+    try { hidden = document.visibilityState === "hidden"; } catch (e) {}
+    if (!hidden || ms > 5000 || typeof MessageChannel !== "function") return new Promise(function (r) { setTimeout(r, ms); });
+    return new Promise(function (r) {
+      var end = Date.now() + ms, ch = new MessageChannel();
+      ch.port1.onmessage = function () {
+        var vis = false;
+        try { vis = document.visibilityState !== "hidden"; } catch (e) {}
+        var left = end - Date.now();
+        if (left <= 0) { ch.port1.close(); r(); return; }
+        if (vis) { ch.port1.close(); setTimeout(r, left); return; }
+        ch.port2.postMessage(0);
+      };
+      ch.port2.postMessage(0);
+    });
+  }
 
   function visible(el) {
     if (!el) return false;
@@ -209,37 +228,10 @@
     return true;
   }
 
-  // Select one or more options in a MULTISELECT rendered in a modal, by
-  // KEYBOARD (pointer events on a portaled option close the dialog). The combo
-  // must be focusable; we open it, then arrow+Enter to each wanted option.
-  // `optionOrder` is the full option list in menu order (top to bottom).
-  async function selectMenuByKeyboard(combo, wantedTexts, optionOrder) {
-    if (!combo) return { ok: false, reason: "no combobox" };
-    try { combo.focus(); } catch (e) {}
-    keyPress(combo, "ArrowDown", KEY.ArrowDown); // open / enter the menu
-    await sleep(250);
-    var selected = [];
-    // Walk the menu top-to-bottom; toggle the ones we want.
-    for (var i = 0; i < optionOrder.length; i++) {
-      var active = document.activeElement || combo;
-      // highlight the i-th item (we arrowed into item 0 already on open on some
-      // builds; move down one per step after the first)
-      if (i > 0) { keyPress(active, "ArrowDown", KEY.ArrowDown); await sleep(120); active = document.activeElement || combo; }
-      var hereText = norm(active && active.textContent);
-      if (wantedTexts.indexOf(hereText) !== -1 && selected.indexOf(hereText) === -1) {
-        keyPress(active, "Enter", KEY.Enter);
-        selected.push(hereText);
-        await sleep(150);
-      }
-    }
-    return { ok: selected.length === wantedTexts.length, selected: selected };
-  }
-
-
   // Multi-select by CLICKING each option.
   // Radix/Headless-style listboxes move a VIRTUAL highlight
-  // (aria-activedescendant) rather than real DOM focus, so the keyboard walk in
-  // selectMenuByKeyboard read document.activeElement and almost never matched —
+  // (aria-activedescendant) rather than real DOM focus, so a keyboard walk (the
+  // removed selectMenuByKeyboard) read document.activeElement and almost never matched —
   // in the live run it ticked exactly ONE event and its stray Enter presses
   // submitted the dialog repeatedly, producing duplicate subscriptions.
   // Verified live on Dash2 QA 2026-10-31.
@@ -457,7 +449,8 @@
     }
     return [norm(b.textContent)];
   }
-  function findSectionSave(companion) {
+  // strict === true: never fall back to the global [Back][Save] bar (null instead).
+  function findSectionSave(companion, strict) {
     var saves = buttonsByText("Save");
     var groupTexts = saveGroupTexts;
     // 1) grouped with the section companion
@@ -470,9 +463,9 @@
     for (var j = 0; j < saves.length; j++) {
       if (groupTexts(saves[j]).indexOf("Back") === -1) return saves[j];
     }
+    if (strict === true) return null;
     return saves[0] || null;
   }
-  function clickSectionSave(companion) { return clickEl(findSectionSave(companion)); }
 
   // The GLOBAL page Save (bottom-right): the visible "Save" whose sibling-button
   // group contains "Back". Clicked once at the very end of a Dash2 import to
@@ -489,15 +482,6 @@
       return (rb.top - ra.top) || (rb.left - ra.left);
     });
     return saves[0] || null;
-  }
-  // Use the pointer sequence: the panel's overall Save is a React/Radix button
-  // and a bare .click() is not guaranteed to register (same family as the tab
-  // triggers and "Add to Assistance").
-  function clickGlobalSave() {
-    var b = findGlobalSave();
-    if (!b) return false;
-    pressSequence(b);
-    return true;
   }
 
   // ---- state detection ----------------------------------------------------
@@ -553,25 +537,13 @@
     }).map(function (n) { return norm(n.textContent); }).filter(Boolean);
   }
   // { state: "ok"|"fail"|"none", text } — a fresh failure wins over a fresh success.
-  // Without a snapshot (legacy callers) the toasts on screen at the call are
-  // only weak evidence: they may be left over from an earlier save. A
-  // pre-existing success counts only after a grace period in which no fresh
-  // failure appeared, and a permanent status line ("Last saved 2 min ago")
-  // never counts.
-  var STATUS_LINE = /\b(last|auto)[- ]?saved\b|\bago\b/i;
+  // Every caller passes `before` (a toastSnapshot() taken right before its
+  // click). Without one, only toasts that appear from now on count: a toast
+  // already on screen may be left over from an earlier save and never decides.
   async function waitToastResult(re, timeoutMs, before) {
     timeoutMs = timeoutMs || 3000;
-    var start = Date.now(), deadline = start + timeoutMs, ok = null, preOk = null;
-    var implicit = !before || !before.m;
-    if (implicit) {
-      before = toastSnapshot();
-      var pre = [];
-      before.m.forEach(function (t) { if (t) pre.push(t); });
-      var preBad = pre.filter(function (t) { return TOAST_FAIL.test(t); })[0];
-      if (preBad) return { state: "fail", text: preBad };
-      preOk = pre.filter(function (t) { return re.test(t) && !STATUS_LINE.test(t); })[0] || null;
-    }
-    var grace = Math.min(1500, timeoutMs);
+    var deadline = Date.now() + timeoutMs, ok = null;
+    if (!before || !before.m) before = toastSnapshot();
     while (true) {
       var fresh = freshToastTexts(before);
       var bad = fresh.filter(function (t) { return TOAST_FAIL.test(t); })[0];
@@ -579,17 +551,10 @@
       var good = fresh.filter(function (t) { return re.test(t) && !TOAST_FAIL.test(t); })[0];
       if (good) ok = good;
       if (ok && !saveInFlight()) return { state: "ok", text: ok };
-      if (!ok && preOk && Date.now() - start >= grace && !saveInFlight()) return { state: "ok", text: preOk };
       if (Date.now() >= deadline) break;
       await sleep(200);
     }
-    if (!ok && preOk) ok = preOk;
     return ok ? { state: "ok", text: ok } : { state: "none", text: "" };
-  }
-  // Legacy boolean form; pass `before` (toastSnapshot()) to ignore old toasts.
-  async function waitForToast(re, timeoutMs, before) {
-    var r = await waitToastResult(re, timeoutMs, before);
-    return r.state === "ok";
   }
   // A save still running: "Saving…" text, aria-busy, or (new UI) a disabled
   // Save in an open "Unsaved changes" bar that isn't asking to fix fields.
@@ -786,8 +751,9 @@
   // press on inert text (dismissMenu).
   async function v2CloseCombo(btn) {
     if (!v2Expanded(btn)) return;
-    clickEl(btn); await sleep(200);
-    if (v2Expanded(btn)) { pressSequence(btn); await sleep(250); }
+    clickEl(btn);
+    for (var t = Date.now() + 200; Date.now() < t && v2Expanded(btn); ) await sleep(25);
+    if (v2Expanded(btn)) { pressSequence(btn); for (var t2 = Date.now() + 250; Date.now() < t2 && v2Expanded(btn); ) await sleep(25); }
     if (v2Expanded(btn) && menuIsOpen()) { await dismissMenu(null, null); }
   }
   // The trigger shows a decorated value ("OpenAI · gpt-4o"): `want` counts when
@@ -840,20 +806,20 @@
         // once); a bare click on the next attempt for triggers that toggle on
         // both pointerdown and click.
         if (a % 2 === 0) pressSequence(btn); else clickEl(btn);
-        for (var w0 = 0; w0 < 6 && !v2Expanded(cur()) && !v2Listbox(cur(), pre); w0++) await sleep(120);
+        for (var w0 = 0; w0 < 24 && !v2Expanded(cur()) && !v2Listbox(cur(), pre); w0++) await sleep(30);
         btn = cur();
         if (!v2Expanded(btn) && !v2Listbox(btn, pre)) continue;
       }
       opened = true;
       var lb = null, until = Date.now() + 3200;
-      while (!lb && Date.now() < until) { lb = v2Listbox(cur(), pre); if (!lb) await sleep(150); }
+      while (!lb && Date.now() < until) { lb = v2Listbox(cur(), pre); if (!lb) await sleep(30); }
       if (!lb) continue;
       listSeen = true;
       var search = isText ? v2SearchBox(lb) : null, typed = false;
       // A query left in the box (persisting search) hides options: clear it.
       if (search && search.value) { setReactInput(search, ""); await sleep(300); lb = v2Listbox(cur(), pre) || lb; }
       var opts2 = v2Options(lb), until2 = Date.now() + 3000;
-      while (!opts2.length && Date.now() < until2) { await sleep(200); lb = v2Listbox(cur(), pre) || lb; opts2 = v2Options(lb); }
+      while (!opts2.length && Date.now() < until2) { await sleep(40); lb = v2Listbox(cur(), pre) || lb; opts2 = v2Options(lb); }
       // Read what is offered BEFORE typing into a search box.
       offered = opts2.map(v2OptionText);
       var hit = opts2.filter(function (o) { return match(v2OptionText(o), o); });
@@ -873,7 +839,9 @@
         await v2CloseCombo(cur());
         return { ok: false, value: v2ComboValue(cur()), offered: offered, why: pick ? "the option is disabled" : "not offered" };
       }
-      clickEl(pick); await sleep(300);
+      clickEl(pick);
+      // poll for the choice to land (was a fixed 300 ms)
+      for (var w1 = 0, t1 = Date.now() + 300; Date.now() < t1 && !(took(cur()) && !v2Expanded(cur())); w1++) await sleep(25);
       btn = cur();
       // Lists that select on mousedown / pointerdown ignore a bare click.
       if (!took(btn) && pick.getAttribute("aria-selected") !== "true" && pick.isConnected && visible(pick) && v2Expanded(btn)) {
@@ -888,7 +856,7 @@
       if (typed && search.isConnected && v2Expanded(btn)) { setReactInput(search, ""); await sleep(150); }
       if (v2Expanded(btn)) await v2CloseCombo(btn);
       // A controlled value may commit a little later.
-      for (var w3 = 0; w3 < 8 && !took(cur()); w3++) await sleep(200);
+      for (var w3 = 0, t3 = Date.now() + 1600; Date.now() < t3 && !took(cur()); w3++) await sleep(40);
       btn = cur();
       if (took(btn)) return { ok: true, value: v2ComboValue(btn), offered: offered };
     }
@@ -916,7 +884,9 @@
     for (var a = 0; a < 3; a++) {
       if ((sw.getAttribute("aria-checked") === "true") === !!on) return true;
       if (a === 0) clickEl(sw); else pressSequence(sw);
-      await sleep(250);
+      for (var t = Date.now() + 250; Date.now() < t && (sw.getAttribute("aria-checked") === "true") !== !!on; ) await sleep(25);
+      // a switch that flips at once and is then rolled back by the app: look again
+      if ((sw.getAttribute("aria-checked") === "true") === !!on) await sleep(60);
     }
     return (sw.getAttribute("aria-checked") === "true") === !!on;
   }
@@ -1034,32 +1004,16 @@
     if (suspect) return { state: "failed", text: suspect.text };
     return { state: "unconfirmed", text: "the Save didn't finish" };
   }
-  // Wait for a NEW (or updated-in-place) toast after `before` (a snapshot from
-  // v2Toasts()): returns { ok:true|false|null, text } — null = none within the budget.
-  async function v2WaitToast(before, okRe, timeoutMs) {
-    var deadline = Date.now() + (timeoutMs || 8000);
-    while (Date.now() < deadline) {
-      await sleep(200);
-      var fresh = v2FreshToasts(before);
-      var bad = fresh.filter(function (x) { return v2ToneBad(x) || V2_FAIL_RE.test(x.text); })[0];
-      if (bad) return { ok: false, text: bad.text };
-      var good = fresh.filter(function (x) { return x.tone === "success" || (okRe || V2_OK_RE).test(x.text); })[0];
-      if (good) return { ok: true, text: good.text };
-    }
-    return { ok: null, text: "" };
-  }
-
   window.MagicPortDom = {
     sleep: sleep, visible: visible, norm: norm,
     pressSequence: pressSequence, keyPress: keyPress, KEY: KEY,
     setReactInput: setReactInput,
     openDropdown: openDropdown, findOption: findOption,
-    selectSingleOption: selectSingleOption, selectMenuByKeyboard: selectMenuByKeyboard, selectMenuByClick: selectMenuByClick, menuIsOpen: menuIsOpen, dismissMenu: dismissMenu,
+    selectSingleOption: selectSingleOption, selectMenuByClick: selectMenuByClick, menuIsOpen: menuIsOpen, dismissMenu: dismissMenu,
     setSingleDropdown: setSingleDropdown,
     clickEl: clickEl, buttonsByText: buttonsByText, clickButtonByText: clickButtonByText,
-    findSectionSave: findSectionSave, clickSectionSave: clickSectionSave,
-    findGlobalSave: findGlobalSave, clickGlobalSave: clickGlobalSave,
-    isAuthRedirect: isAuthRedirect, waitFor: waitFor, waitForToast: waitForToast,
+    findSectionSave: findSectionSave, findGlobalSave: findGlobalSave,
+    isAuthRedirect: isAuthRedirect, waitFor: waitFor,
     toastSnapshot: toastSnapshot, freshToastTexts: freshToastTexts, waitToastResult: waitToastResult,
     saveInFlight: saveInFlight, waitSaveIdle: waitSaveIdle, TOAST_FAIL: TOAST_FAIL,
     popoverItems: popoverItems,
@@ -1067,6 +1021,6 @@
     V2_SECTIONS: V2_SECTIONS, v2IsNewUi: v2IsNewUi, v2SectionButton: v2SectionButton, v2ActiveSection: v2ActiveSection,
     v2GotoSection: v2GotoSection, v2LabelOf: v2LabelOf, v2Combo: v2Combo, v2ComboValue: v2ComboValue, v2PickCombo: v2PickCombo,
     v2Switch: v2Switch, v2SetSwitch: v2SetSwitch, v2SaveBar: v2SaveBar, v2SaveButton: v2SaveButton,
-    v2Toasts: v2Toasts, v2SaveAll: v2SaveAll, v2WaitToast: v2WaitToast
+    v2Toasts: v2Toasts, v2SaveAll: v2SaveAll
   };
 })();

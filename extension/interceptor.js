@@ -7,12 +7,19 @@
  * application/json only, at most 5 MB each) as they flow by, and hands them to
  * the extension's content script (ISOLATED world) on request.
  *
- * Private channel: at document_start — before any page script can run — this
- * script and bridge.js (ISOLATED world, also document_start) meet on one
- * <promptport-bridge> element that is taken out of the document straight away.
- * Events dispatched on that detached element reach only the two scripts that
- * hold a reference to it, so a script in the page can neither read nor forge
- * what the extension receives.
+ * Extension channel: at document_start — before any page script can run —
+ * this script and bridge.js (ISOLATED world, also document_start) meet on one
+ * <promptport-bridge> element that is taken out of the document straight away
+ * (at the latest before the first page script runs). Events dispatched on that
+ * detached element reach only listeners on it. The DOM / event / JSON methods
+ * used for it are saved here before the page can replace them, so a later
+ * override of dispatchEvent, CustomEvent, addEventListener or JSON.parse
+ * doesn't hand the page the element. This is defence in depth, NOT a hard
+ * boundary: this script shares the page's JavaScript world, so a page script
+ * could in principle still tamper with what is captured here (e.g. by patching
+ * fetch or Array methods first). The extension therefore treats everything
+ * that arrives over this channel as untrusted data — bridge.js checks message
+ * shapes and content.js validates what it uses.
  *
  * Every kept response is tagged with the page it was captured on (page key =
  * the bot id in the address, else the path) and with the bot id in the
@@ -24,8 +31,55 @@
 (function () {
   "use strict";
 
+  // ---- built-ins saved at document_start, before any page script runs ------
+  // Called through bound "call" wrappers, so a page that later replaces the
+  // prototype method (or Function.prototype.call) can't intercept them.
+  var uncurry = Function.prototype.bind.bind(Function.prototype.call);
+  var ET = EventTarget.prototype;
+  var dispatchOn = uncurry(ET.dispatchEvent);
+  var listenOn = uncurry(ET.addEventListener);
+  var removeChildOf = uncurry(Node.prototype.removeChild);
+  var appendChildTo = uncurry(Node.prototype.appendChild);
+  var createEl = uncurry(Document.prototype.createElement);
+  var setAttr = uncurry(Element.prototype.setAttribute);
+  var getAttr = uncurry(Element.prototype.getAttribute);
+  var parentOf = (function () {
+    var d = Object.getOwnPropertyDescriptor(Node.prototype, "parentNode");
+    return d && d.get ? uncurry(d.get) : function () { return null; };
+  })();
+  // URL parsing for the same-site check (constructor + getters saved).
+  var URLC = window.URL;
+  var urlGet = function (name) {
+    var d = URLC && Object.getOwnPropertyDescriptor(URLC.prototype, name);
+    return d && d.get ? uncurry(d.get) : null;
+  };
+  var urlProtocol = urlGet("protocol"), urlHostname = urlGet("hostname");
+  var urlPathname = urlGet("pathname"), urlSearch = urlGet("search");
+  var keysOf = Object.keys;
+  var CE = window.CustomEvent;
+  var detailOf = (function () {
+    var d = Object.getOwnPropertyDescriptor(CustomEvent.prototype, "detail");
+    return d && d.get ? uncurry(d.get) : function (ev) { return ev.detail; };
+  })();
+  var MO = window.MutationObserver;
+  var moObserve = MO ? uncurry(MO.prototype.observe) : null;
+  var moDisconnect = MO ? uncurry(MO.prototype.disconnect) : null;
+  var jsonParse = JSON.parse;
+  var jsonStringify = JSON.stringify;
+  var now = Date.now;
+  var createObj = Object.create;
+  // An event init with no prototype: the browser reads bubbles / cancelable /
+  // composed from it, and a getter the page puts on Object.prototype must not
+  // see (or change) the payload.
+  function evInit(detail) {
+    var o = createObj(null);
+    o.detail = detail; o.bubbles = false; o.cancelable = false; o.composed = false;
+    return o;
+  }
+
   var NS = "PROMPTPORT_BRIDGE";
   var MAX_BYTES = 5 * 1024 * 1024;   // never keep (or even read) a body larger than this
+  var BUDGET = 40 * 1024 * 1024;     // all kept bodies together (ring + gateway store), approx.
   var RING_MAX = 25;
   var captures = [];        // recent relevant JSON payloads, most recent last: { url, at, data, key, urlBot }
   var lastAssistant = null; // newest assistant payload (same shape), kept even after captures roll over
@@ -89,7 +143,7 @@
   // by address, and the export looks the agent up there).
   var UPDATE_RE = /^(.*\/v1\/voiceagents\/)update\/([0-9a-f-]{36})\/?(?:[?#].*)?$/i;
   var GW_MAX = 80;           // bounded: the bot list page prefetches every listed bot
-  function recordGateway(url, method, data) {
+  function recordGateway(url, method, data, bytes) {
     var m = (method || "GET").toUpperCase();
     var up = m === "POST" ? String(url || "").match(UPDATE_RE) : null;
     if (up) {
@@ -115,7 +169,7 @@
     pruneGateway();
     var id = gwUrlBotId(url);
     if (id && gatewayBot && id !== gatewayBot) return;   // another bot's response
-    gateway[url] = { url: url, at: Date.now(), data: data };
+    gateway[url] = { url: url, at: now(), data: data, bytes: bytes || 0 };
     var keys = Object.keys(gateway);
     if (keys.length > GW_MAX) {
       // Evicted first: other bots' entries, then catalogues; this bot's own
@@ -127,46 +181,144 @@
   }
 
   // Only bot-related API responses are kept (never arbitrary page traffic).
-  var RELEVANT_RE = /assistant|agent|bot\b|bots\b|tool|webhook|voice|language|provider/i;
-  function relevant(url) {
+  // What the extension reads from captures: the 2-field gateway (GATEWAY_RE)
+  // and, on the 5-field dashboard, any payload that holds the bot's prompt /
+  // tools / voice settings — whose endpoints (e.g. /ca/api/v0/agent/...) are
+  // not all known, so the keyword match stays broad. It is narrowed only by
+  // what is certainly NOT bot configuration: UI words that merely contain a
+  // keyword ("toolbar", "tooltip") and the big list / log / analytics feeds.
+  var RELEVANT_RE = /assistant|agent|bot\b|bots\b|tool(?!bar|tip)|webhook|voice|language|provider/i;
+  var NOISE_RE = /\/(?:analytics|metrics|telemetry|logs?|call[-_]?logs?|call[-_]?history|calls|recordings?|transcripts?|billing|usage|notifications?)(?:[\/?#]|$)|\.(?:js|mjs|css|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf)(?:[?#]|$)/i;
+  // Only the page's own site (last two labels of its host, e.g. ringg.ai
+  // covers prod-api.ringg.ai), over https. Third-party traffic is never kept.
+  var SITE = (function () {
+    try { return String(location.hostname || "").toLowerCase().split(".").slice(-2).join("."); } catch (e) { return ""; }
+  })();
+  // Parsed { path, search } of a same-site https request URL, else null.
+  function sameSiteUrl(url) {
     var u = String(url || "");
-    if (!u || /^(blob|data):/i.test(u)) return false;
-    var p = u;
-    try { var x = new URL(u, location.href); p = x.pathname + x.search; } catch (e) {}
-    return GATEWAY_RE.test(p) || RELEVANT_RE.test(p);
+    if (!u || !SITE || SITE.indexOf(".") === -1 || !URLC || !urlProtocol || !urlHostname || !urlPathname || !urlSearch) return null;
+    try {
+      var x = new URLC(u, location.href);
+      if (urlProtocol(x) !== "https:") return null;
+      var h = String(urlHostname(x)).toLowerCase();
+      if (h !== SITE && h.slice(-(SITE.length + 1)) !== "." + SITE) return null;
+      return { path: urlPathname(x), search: urlSearch(x) };
+    } catch (e) { return null; }
   }
-  function jsonType(ct) { ct = String(ct || "").toLowerCase(); return ct.indexOf("json") !== -1 && ct.indexOf("event-stream") === -1; }
+  function relevant(url) {
+    var x = sameSiteUrl(url);
+    if (!x) return false;
+    var p = x.path + x.search, path = x.path;
+    if (GATEWAY_RE.test(p)) return true;
+    return RELEVANT_RE.test(p) && !NOISE_RE.test(path);
+  }
+  // application/json or any "+json" type (application/vnd.x+json, problem+json);
+  // not ndjson / json-seq / event streams.
+  function jsonType(ct) {
+    var mime = String(ct || "").split(";")[0].replace(/^\s+|\s+$/g, "").toLowerCase();
+    return mime === "application/json" || /^[a-z0-9.+-]+\/[a-z0-9.+-]*\+json$/.test(mime);
+  }
 
   var ASSIST_KEYS = ["objective", "first_message", "firstmessage", "greeting",
     "response_guideline", "responseguideline", "guideline", "conversation", "script", "faq"];
-  function looksLikeAssistant(s) {
-    if (typeof s !== "string") { try { s = JSON.stringify(s); } catch (e) { return false; } }
+  function hitsIn(s, seen) {
     s = String(s || "").toLowerCase();
-    var hits = 0;
-    ASSIST_KEYS.forEach(function (k) { if (s.indexOf(k) !== -1) hits++; });
-    return hits >= 2;
+    for (var i = 0; i < ASSIST_KEYS.length; i++) if (!seen[i] && s.indexOf(ASSIST_KEYS[i]) !== -1) { seen[i] = 1; seen.n++; }
+    return seen.n;
+  }
+  // Text: a substring test on the body. An already-parsed object (XHR
+  // responseType "json"): its KEY names are checked in a bounded walk instead
+  // of serialising the whole payload.
+  function looksLikeAssistant(s) {
+    var seen = { n: 0 };
+    if (typeof s === "string") return hitsIn(s, seen) >= 2;
+    if (!s || typeof s !== "object") return false;
+    var stack = [{ o: s, d: 0 }], visited = 0;
+    while (stack.length && visited < 5000) {
+      var top = stack.pop(), o = top.o;
+      visited++;
+      if (Array.isArray(o)) {
+        for (var a = 0; a < o.length && a < 50; a++) if (o[a] && typeof o[a] === "object" && top.d < 6) stack.push({ o: o[a], d: top.d + 1 });
+        continue;
+      }
+      for (var k in o) {
+        if (!Object.prototype.hasOwnProperty.call(o, k)) continue;
+        if (hitsIn(k, seen) >= 2) return true;
+        var v = o[k];
+        if (v && typeof v === "object" && top.d < 6) stack.push({ o: v, d: top.d + 1 });
+      }
+    }
+    return false;
+  }
+
+  // Approximate size of an already-parsed payload (for the byte budget):
+  // string lengths plus a little per value, counted until `cap` is passed.
+  function approxSize(o, cap) {
+    var n = 0, stack = [o];
+    while (stack.length && n <= cap) {
+      var v = stack.pop();
+      if (typeof v === "string") n += v.length + 2;
+      else if (v && typeof v === "object") {
+        n += 2;
+        for (var k in v) { if (Object.prototype.hasOwnProperty.call(v, k)) { n += k.length + 4; stack.push(v[k]); } }
+      } else n += 8;
+    }
+    return n;
+  }
+
+  // Keep every kept body together under BUDGET: the oldest ring entries go
+  // first, then gateway entries in the same order GW_MAX evicts them.
+  function enforceBudget() {
+    var counted = typeof Set === "function" ? new Set() : null, total = 0;
+    var add = function (c) {
+      if (!c || (counted && counted.has(c.data))) return;
+      if (counted) counted.add(c.data);
+      total += c.bytes || 0;
+    };
+    captures.forEach(add);
+    Object.keys(gateway).forEach(function (u) { add(gateway[u]); });
+    if (lastAssistant) add(lastAssistant);
+    if (total <= BUDGET) return;
+    var inGateway = function (d) { return Object.keys(gateway).some(function (u) { return gateway[u].data === d; }); };
+    while (total > BUDGET && captures.length) {
+      var c = captures.shift();
+      if (c !== lastAssistant && !inGateway(c.data)) total -= c.bytes || 0;
+    }
+    if (total <= BUDGET) return;
+    var rank = function (u) { var b = gwUrlBotId(u); return !b ? 1 : (gatewayBot && b === gatewayBot ? 2 : 0); };
+    var keys = Object.keys(gateway).sort(function (a, b) { return (rank(a) - rank(b)) || (gateway[a].at - gateway[b].at); });
+    for (var i = 0; i < keys.length && total > BUDGET; i++) {
+      var g = gateway[keys[i]];
+      delete gateway[keys[i]];
+      if (!(lastAssistant && lastAssistant.data === g.data)) total -= g.bytes || 0;
+    }
   }
 
   // reqKey: the page key when the request was MADE (a response that lands after
   // the page moved on belongs to the page that asked for it).
   function record(url, method, text, data, reqKey) {
+    if (!sameSiteUrl(url)) return;   // covers the ring and the gateway store
+    var bytes;
     if (data === undefined) {
       if (!text || typeof text !== "string" || text.length > MAX_BYTES) return;
-      try { data = JSON.parse(text); } catch (e) { return; }
+      try { data = jsonParse(text); } catch (e) { return; }
+      bytes = text.length;
     }
     if (!data || typeof data !== "object") return;
+    if (bytes === undefined) { bytes = approxSize(data, MAX_BYTES); if (bytes > MAX_BYTES) return; }
     syncPage();
     var ub = urlBot(url);
     // Without its own bot id, a response asked for by a page we already left is dropped.
     if (!ub && reqKey && reqKey !== ringKey) return;
-    var entry = { url: url, at: Date.now(), data: data, key: reqKey || ringKey, urlBot: ub };
+    var entry = { url: url, at: now(), data: data, key: reqKey || ringKey, urlBot: ub, bytes: bytes };
     captures.push(entry);
     if (captures.length > RING_MAX) captures.shift();
-    try { recordGateway(url, method, data); } catch (e) {}
-    if (looksLikeAssistant(text != null ? text : data)) {
-      lastAssistant = entry;
-      send("assistant-data", tagged(entry));
-    }
+    try { recordGateway(url, method, data, bytes); } catch (e) {}
+    var isAssistant = looksLikeAssistant(text != null ? text : data);
+    if (isAssistant) lastAssistant = entry;
+    try { enforceBudget(); } catch (e) {}
+    if (isAssistant) send("assistant-data", tagged(entry));
   }
   function tagged(c) { return { url: c.url, at: c.at, data: c.data, key: c.key, urlBot: c.urlBot }; }
 
@@ -178,13 +330,20 @@
     for (var i = 0; i < scripts.length; i++) {
       var t = scripts[i].textContent || "";
       if (t.length > 200 && t.length <= MAX_BYTES && /objective|first_?message|faq|guideline|script/i.test(t)) {
-        try { found.push({ url: "embedded-script", data: JSON.parse(t), key: initialKey, urlBot: "" }); } catch (e) {}
+        try { found.push({ url: "embedded-script", data: jsonParse(t), key: initialKey, urlBot: "" }); } catch (e) {}
       }
     }
     return found;
   }
 
-  // ---- private channel ------------------------------------------------------
+  // ---- extension channel ----------------------------------------------------
+  // Whichever of interceptor.js / bridge.js runs second finds the element, takes
+  // it out at once and says "pp-hello" on it. The first one, if no partner
+  // shows up in the same document_start batch, takes it out itself before the
+  // first page script can run: a MutationObserver fires at the microtask
+  // checkpoint the HTML parser performs before running each parser-inserted
+  // script (the parser's own insertions trigger it). setTimeout /
+  // readystatechange stay as backstops.
   var bridgeEl = null;
   (function handshake() {
     try {
@@ -192,22 +351,36 @@
       if (!de) return;
       var TAG = "promptport-bridge";
       for (var c = de.firstElementChild; c; c = c.nextElementSibling) {
-        if (c.localName === TAG && c.getAttribute("data-pp") === "1") { bridgeEl = c; break; }
+        if (c.localName === TAG && getAttr(c, "data-pp") === "1") { bridgeEl = c; break; }
       }
-      if (bridgeEl) { de.removeChild(bridgeEl); return; }
-      // First of the two: leave it for bridge.js (same document_start batch) and
-      // take it out at the latest once the current task ends.
-      bridgeEl = document.createElement(TAG);
-      bridgeEl.setAttribute("data-pp", "1");
-      de.appendChild(bridgeEl);
-      var drop = function () { try { if (bridgeEl.parentNode) bridgeEl.parentNode.removeChild(bridgeEl); } catch (e) {} };
+      if (bridgeEl) {
+        removeChildOf(de, bridgeEl);
+        try { dispatchOn(bridgeEl, new CE("pp-hello", evInit(null))); } catch (e) {}
+        return;
+      }
+      // First of the two: leave it for bridge.js (same document_start batch).
+      var el = createEl(document, TAG), mo = null, dropped = false;
+      setAttr(el, "data-pp", "1");
+      bridgeEl = el;
+      // One-shot: later triggers (timer, readystatechange) never touch the
+      // element; parentNode is read through the saved native getter.
+      var drop = function () {
+        if (dropped) return;
+        dropped = true;
+        var e0 = el; el = null;
+        try { if (mo) { moDisconnect(mo); mo = null; } } catch (e) {}
+        try { var pn = parentOf(e0); if (pn) removeChildOf(pn, e0); } catch (e) {}
+      };
+      listenOn(el, "pp-hello", drop);
+      appendChildTo(de, el);
+      try { if (MO) { mo = new MO(drop); moObserve(mo, document, { childList: true, subtree: true }); } } catch (e) {}
       setTimeout(drop, 0);
-      document.addEventListener("readystatechange", drop, { once: true });
+      listenOn(document, "readystatechange", drop, { once: true });
     } catch (e) {}
   })();
   function send(type, payload) {
     if (!bridgeEl) return;
-    try { bridgeEl.dispatchEvent(new CustomEvent("pp-to-ext", { detail: { __ns: NS, type: type, payload: payload } })); }
+    try { dispatchOn(bridgeEl, new CE("pp-to-ext", evInit({ __ns: NS, type: type, payload: payload }))); }
     catch (e) { /* payload not clonable — ignore */ }
   }
 
@@ -238,6 +411,11 @@
   // the extension asks for it (a migration is running), an EMPTY body and the
   // JSON Content-Type header are dropped from such a tool request. Nothing else
   // is changed, and a non-empty body is left for the server to judge.
+  // Bounded: each "on" lasts TOOL_FIX_TTL only. The extension must renew it
+  // (re-send "tool-fix" on, e.g. every minute) for as long as a run is adding
+  // tools, and send "off" when the run ends; a run that dies without saying
+  // "off" can't leave the fix on for long.
+  var TOOL_FIX_TTL = 2 * 60 * 1000;
   var toolFixUntil = 0;
   function isEmptyBody(b) {
     if (b == null || b === "") return true;
@@ -246,9 +424,9 @@
   }
   function fixToolBody(url, body) {
     try {
-      if (!(toolFixUntil > Date.now()) || typeof body !== "string" || body.length > 200000) return null;
+      if (!(toolFixUntil > now()) || typeof body !== "string" || body.length > 200000) return null;
       if (!/\/v1\/tools(\/|$|\?)/.test(String(url))) return null;
-      var j = JSON.parse(body), c = j && j.config;
+      var j = jsonParse(body), c = j && j.config;
       if (!c || typeof c !== "object" || !/^(GET|DELETE)$/i.test(String(c.method || ""))) return null;
       var changed = false;
       if ("body" in c && isEmptyBody(c.body)) { delete c.body; changed = true; }
@@ -259,7 +437,7 @@
           if (/^content-type$/i.test(k) && /^application\/json\b/i.test(String(val || ""))) delete h[k];
         });
       }
-      return changed ? JSON.stringify(j) : null;
+      return changed ? jsonStringify(j) : null;
     } catch (e) { return null; }
   }
   var origFetch = window.fetch;
@@ -267,12 +445,21 @@
     window.fetch = function () {
       var args = arguments;
       try {
+        // Only a string body in the init object is fixed. fetch(new Request(url,
+        // { body })) is deliberately left alone: a Request's body is a stream
+        // that would have to be read (async) and the Request rebuilt — the
+        // dashboard's tool form doesn't send that way.
         var f0 = args[0], f1 = args[1];
-        if (toolFixUntil > Date.now() && f1 && typeof f1 === "object" && typeof f1.body === "string" &&
+        if (toolFixUntil > now() && f1 && typeof f1 === "object" && typeof f1.body === "string" &&
             /^(POST|PUT|PATCH)$/i.test(String(f1.method || ""))) {
           var u0 = (f0 && typeof f0 === "object" && typeof f0.url === "string") ? f0.url : String(f0);
           var nb = fixToolBody(u0, f1.body);
-          if (nb !== null) { var ni = {}; for (var k in f1) ni[k] = f1[k]; ni.body = nb; args = [f0, ni]; }
+          if (nb !== null) {
+            // Own keys only: nothing inherited from a polluted Object.prototype.
+            var ni = {}, ks = keysOf(f1);
+            for (var j = 0; j < ks.length; j++) ni[ks[j]] = f1[ks[j]];
+            ni.body = nb; args = [f0, ni];
+          }
         }
       } catch (e) {}
       var url = "", method = "GET", reqKey = "";
@@ -288,6 +475,7 @@
           p.then(function (res) {
             try {
               if (!res || !jsonType(res.headers.get("content-type"))) return;
+              if (res.url && !sameSiteUrl(res.url)) return;   // redirected off-site
               var cl = +(res.headers.get("content-length") || 0);
               if (cl > MAX_BYTES) return;
               readCapped(res).then(function (t) { if (t) record(url, method, t, undefined, reqKey); }).catch(function () {});
@@ -310,6 +498,7 @@
       if (!i || !relevant(i.url)) return;
       try {
         if (!jsonType(xhr.getResponseHeader("content-type"))) return;
+        if (xhr.responseURL && !sameSiteUrl(xhr.responseURL)) return;   // redirected off-site
         if (xhr.responseType === "" || xhr.responseType === "text") {
           var t = xhr.responseText;
           if (t && t.length <= MAX_BYTES) record(i.url, i.method, t, undefined, i.key);
@@ -331,14 +520,14 @@
       var sargs = arguments;
       try {
         var i0 = info.get(this);
-        if (i0 && toolFixUntil > Date.now() && /^(POST|PUT|PATCH)$/i.test(i0.method) && typeof sargs[0] === "string") {
+        if (i0 && toolFixUntil > now() && /^(POST|PUT|PATCH)$/i.test(i0.method) && typeof sargs[0] === "string") {
           var nbx = fixToolBody(i0.url, sargs[0]);
           if (nbx !== null) sargs = [nbx];
         }
       } catch (e) {}
       try {
         var i = info.get(this);
-        if (i && !i.hooked) { i.hooked = true; this.addEventListener("load", onLoad); }   // once per instance
+        if (i && !i.hooked) { i.hooked = true; listenOn(this, "load", onLoad); }   // once per instance
       } catch (e) {}
       return sendX.apply(this, sargs);
     };
@@ -361,21 +550,13 @@
     if (embedded.length) post("captures", { list: embedded });
     if (lastAssistant) post("assistant-data", tagged(lastAssistant));
   }
-  if (bridgeEl) bridgeEl.addEventListener("pp-to-page", function (ev) {
-    var msg = ev.detail;
-    if (msg && msg.__ns === NS && msg.type === "request-latest") answer(send);
-    else if (msg && msg.__ns === NS && msg.type === "tool-fix") toolFixUntil = msg.on ? Date.now() + 30 * 60 * 1000 : 0;
-  });
-  // Diagnostics for the page's own scripts (and the test harness): a same-window
-  // "request-latest" is answered on the window. It only repeats what the page
-  // itself already received; nothing posted on the window is ever read by the
-  // extension.
-  window.addEventListener("message", function (ev) {
-    if (ev.source !== window) return;
-    var msg = ev.data;
-    if (!msg || msg.__ns !== NS || msg.type !== "request-latest") return;
-    answer(function (type, payload) {
-      try { window.postMessage({ __ns: NS, type: type, payload: payload }, "*"); } catch (e) {}
-    });
+  // Requests come only from the extension (bridge.js → this element); nothing
+  // posted on the window is listened to.
+  if (bridgeEl) listenOn(bridgeEl, "pp-to-page", function (ev) {
+    var msg;
+    try { msg = detailOf(ev); } catch (e) { return; }
+    if (!msg || typeof msg !== "object" || msg.__ns !== NS) return;
+    if (msg.type === "request-latest") answer(send);
+    else if (msg.type === "tool-fix") toolFixUntil = msg.on === true ? now() + TOOL_FIX_TTL : 0;
   });
 })();

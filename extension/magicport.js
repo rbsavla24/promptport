@@ -99,6 +99,8 @@
     fa: "Persian", he: "Hebrew", sw: "Swahili", fil: "Filipino", tl: "Tagalog"
   };
   var LANG_NAME_CODE = (function () { var m = Object.create(null); Object.keys(LANG_CODE_NAME).forEach(function (k) { m[norm(LANG_CODE_NAME[k])] = k; }); return m; })();
+  // Variables the backend sends on every call: Magic Port never exports or creates them.
+  function isBackendVar(name) { return String(name == null ? "" : name).trim().toLowerCase() === "mobile_number"; }
   function langToName(v) {
     if (!v) return "";
     var base = String(v).split(/[-_]/)[0].toLowerCase();
@@ -143,15 +145,6 @@
     }
   }
 
-  // Dash5 VARIABLE type -> Dash2 variable type (dropdown = String/Date only).
-  function mapVarTypeDash5ToDash2(t) {
-    switch (norm(t)) {
-      case "date": case "datetime": return { type: "Date", flagged: false };
-      case "string": case "":       return { type: "String", flagged: false };
-      default:                      return { type: "String", flagged: true, from: t };
-    }
-  }
-
   // Dash2 -> Dash5 is clean (Dash5 is a superset): keep the base type, strip []
   // array marker into Dash5's "Array".
   function mapKeyTypeDash2ToDash5(t) {
@@ -172,7 +165,7 @@
   // webhook (see enforceDash2AllEvents), so no per-event map is needed.
   var DASH2_EVENTS = ["Transcript ready", "Recording ready", "Analysis completed"];
 
-  function enforceDash2AllEvents(/* events */) {
+  function enforceDash2AllEvents() {
     // Raj: always subscribe to all 3 on a Dash2 destination.
     return DASH2_EVENTS.slice();
   }
@@ -185,10 +178,13 @@
   // A candidate key that is present but empty ([] / {} / null) still counts as
   // found, so a bot with "custom_variables: []" does not fall through to some
   // unrelated nested "variables" list. At the same rank a non-empty value wins.
-  function findEntry(obj, wanted, presence) {
+  // maxDepth: how deep to look (default 8 -- the deep search). Container
+  // lookups on the agent go through findContainer (depth 2) instead.
+  function findEntry(obj, wanted, presence, maxDepth) {
     var wset = wanted.map(nk), best = null, seen = new Set();
+    var lim = typeof maxDepth === "number" ? maxDepth : 8;
     (function visit(node, depth) {
-      if (node == null || typeof node !== "object" || depth > 8) return;
+      if (node == null || typeof node !== "object" || depth > lim) return;
       if (seen.has(node)) return; seen.add(node);
       if (Array.isArray(node)) { for (var i = 0; i < node.length; i++) visit(node[i], depth + 1); return; }
       Object.keys(node).forEach(function (k) {
@@ -206,9 +202,50 @@
         visit(node[k], depth + 1);
       });
     })(obj, 0);
-    return best ? { found: true, value: best.value, empty: !!best.empty } : { found: false, value: null, empty: false };
+    return best ? { found: true, value: best.value, empty: !!best.empty, rank: best.rank } : { found: false, value: null, empty: false, rank: -1 };
   }
   function findValue(obj, wanted, presence) { return findEntry(obj, wanted, presence).value; }
+
+  // CONTAINER lookups (custom_variables, webhooks, analysis, the phased tool
+  // arrays, ...) look only at the agent object itself and at its active
+  // version, at most 2 levels down each. A deep search of the whole agent
+  // grabbed a nested tool's own "variables" / "fields" / "schema" /
+  // "subscriptions" when the bot had none of its own. The deep search
+  // (findEntry with no depth) stays for diagnostics and for lookups INSIDE one
+  // item (a tool's config, a row).
+  // The agent normally arrives already unwrapped (pickAgent): search it as
+  // given first, then its unwrapped child (a still-wrapped capture). Several
+  // version_details and no active id: every version is a scope. Nothing in
+  // any scope: the old deep search, so a shape this misses never loses data.
+  function containerScopes(agentRaw) {
+    var out = [];
+    function add(x) { if (isObj(x) && out.indexOf(x) === -1) out.push(x); }
+    var roots = [agentRaw], inner = unwrap(agentRaw);
+    if (inner !== agentRaw) roots.push(inner);
+    roots.forEach(function (root) {
+      var a = root;
+      if (isObj(root) && Array.isArray(root.agents) && isObj(root.agents[0])) a = root.agents[0];
+      else if (isObj(root) && isObj(root.agents)) a = root.agents;
+      if (!isObj(a)) { add(root); return; }
+      add(a);
+      var vd = a.version_details;
+      if (isObj(vd)) {
+        var act = strOr(a.active_agent_version_id) || strOr(a.active_version_id) || strOr(a.version_id);
+        if (act && own(vd, act)) add(vd[act]);
+        else Object.keys(vd).forEach(function (k) { add(vd[k]); });
+      }
+    });
+    return out;
+  }
+  function findContainer(agentRaw, wanted, presence) {
+    var best = { found: false, value: null, empty: false, rank: -1 };
+    containerScopes(agentRaw).forEach(function (sc) {
+      var e = findEntry(sc, wanted, presence, 2);
+      if (!e.found) return;
+      if (!best.found || e.rank < best.rank || (e.rank === best.rank && best.empty && !e.empty)) best = e;
+    });
+    return best.found ? best : findEntry(agentRaw, wanted, presence);
+  }
 
   // Pick the first present string field from an object by candidate names.
   function pickStr(o, cands) {
@@ -330,10 +367,10 @@
   // ---- 2. Custom Variables (REQ-1: ALL of them) ---------------------------
   // CONFIRM@TEST candidate container & item field names against live JSON.
   function extractVariables(agent) {
-    var arr = findValue(agent, [
+    var arr = findContainer(agent, [
       "custom_variables", "customvariables", "variables", "dynamic_variables",
       "dynamicvariables", "call_variables", "template_variables"
-    ], true);
+    ], true).value;
     var out = [];
     if (Array.isArray(arr)) {
       arr.forEach(function (v) {
@@ -379,7 +416,7 @@
   }
   function extractAnalysis(agent) {
     // Real Dash5 shape: custom_analysis_prompt = { prompt, keys:{name:type}, defaults:{name:val} }.
-    var hit = findEntry(agent, [
+    var hit = findContainer(agent, [
       "custom_analysis_prompt", "customanalysisprompt",
       "advanced_analysis", "post_call_analysis", "custom_analysis", "analysis"
     ], true);
@@ -390,10 +427,12 @@
     if (hit.found && hit.empty) return { prompt: "", keys: [] };
     var scope = (node && typeof node === "object" && !Array.isArray(node)) ? node : agent;
     var prompt = pickStr(scope, ["prompt", "analysis_prompt", "analysisprompt", "system_prompt", "instructions"]);
-    var keysSrc = findValue(scope, [
-      "keys", "required_keys", "requiredkeys", "schema", "fields", "data_points", "datapoints", "extraction_schema"
-    ], scope !== agent);
-    var defaults = findValue(scope, ["defaults", "default_values", "defaultvalues"]);
+    // Inside the analysis node a deep look is safe; with no node, the keys are
+    // a container on the agent (never a tool's nested "fields" / "schema").
+    var KEY_CANDS = ["keys", "required_keys", "requiredkeys", "schema", "fields", "data_points", "datapoints", "extraction_schema"];
+    var DEF_CANDS = ["defaults", "default_values", "defaultvalues"];
+    var keysSrc = scope !== agent ? findValue(scope, KEY_CANDS, true) : findContainer(agent, KEY_CANDS, false).value;
+    var defaults = scope !== agent ? findValue(scope, DEF_CANDS) : findContainer(agent, DEF_CANDS, false).value;
     var keys = [];
     if (Array.isArray(keysSrc)) {
       keysSrc.forEach(function (k) {
@@ -422,10 +461,10 @@
 
   // ---- 6. Event Subscription ---------------------------------------------
   function extractWebhooks(agent) {
-    var arr = findValue(agent, [
+    var arr = findContainer(agent, [
       "event_subscriptions", "eventsubscriptions", "webhooks", "subscriptions",
       "event_webhooks", "callbacks"
-    ], true);
+    ], true).value;
     var out = [];
     if (Array.isArray(arr)) {
       arr.forEach(function (w) {
@@ -444,6 +483,9 @@
         var h = w.headers != null ? w.headers : (w.request_headers != null ? w.request_headers : w.webhook_headers);
         var hc = Array.isArray(h) ? h.filter(function (x) { return x != null; }).length : (isObj(h) ? Object.keys(h).length : 0);
         var hook = { url: url, method: method, events: events };
+        var wn = "";
+        ["name", "webhook_name", "subscription_name", "title", "label"].forEach(function (f) { if (!wn && own(w, f)) wn = strOr(w[f]); });
+        if (wn) hook.name = wn;
         if (hc) hook.headerCount = hc;
         if (url) out.push(hook);
       });
@@ -497,13 +539,30 @@
     var cfg = (t && t.config) || {};
     return !!(pickStr(cfg, ["url", "api_url", "endpoint"]) || pickStr(t || {}, ["url"]));
   }
+  // The part of a source tool the import reads: its name/type/phase/enabled
+  // flags, the timeout fields (toolSettingsWanted), the top-level URL/method
+  // fallbacks, and the WHOLE config (extractToolParts deep-searches it for
+  // headers / query / path / body under several spellings, so nothing in it is
+  // cut). Everything else on the tool (ids, audit fields, descriptions, retry
+  // and output settings) is left out of the export. A tool without a config
+  // object is kept whole: its rows may sit anywhere in it.
+  var TOOL_RAW_FIELDS = ["tool_name", "name", "label", "tool_type", "type", "tool_phase", "is_enabled", "enabled",
+    "execution_order", "url", "api_url", "endpoint", "request_url", "method", "http_method",
+    "timeout", "timeout_ms", "timeoutMs", "timeout_in_ms", "timeout_sec", "timeout_seconds", "timeoutSeconds", "timeout_in_seconds"];
+  function toolRawForExport(t) {
+    if (!isObj(t) || !isObj(t.config)) return t;
+    var r = {};
+    TOOL_RAW_FIELDS.forEach(function (k) { if (own(t, k) && t[k] !== undefined) r[k] = t[k]; });
+    r.config = t.config;
+    return r;
+  }
   function extractTools(agent) {
     var byPhase = { pre_call: [], on_call: [], post_call: [] };
     var skipped = [];  // non-API tools found in the phased arrays (reported)
     // Non-API tool containers that are never API cURL tools — recorded whole.
     var NON_API_CONTAINERS = ["embedded_on_call_tools", "whatsapp_template_tools", "whatsapp_flow_tools"];
     PHASES.forEach(function (phase) {
-      var arr = findValue(agent, [TOOL_FIELD[phase]], true);
+      var arr = findContainer(agent, [TOOL_FIELD[phase]], true).value;
       if (!Array.isArray(arr)) return;
       arr.forEach(function (t) {
         if (!t || typeof t !== "object") return;
@@ -526,12 +585,12 @@
           url: toolUrl(t),
           // The tool's OWN flag (a nested config.retry.is_enabled:false is not the tool's).
           enabled: own(t, "is_enabled") ? t.is_enabled !== false : (own(cfg, "is_enabled") ? cfg.is_enabled !== false : true),
-          raw: t  // full tool definition (config.headers/body/... — CONTAINS CREDENTIALS)
+          raw: toolRawForExport(t)  // what the import reads (config.headers/body/... — may hold credentials)
         });
       });
     });
     NON_API_CONTAINERS.forEach(function (field) {
-      var arr = findValue(agent, [field]);
+      var arr = findContainer(agent, [field], false).value;
       if (!Array.isArray(arr)) return;
       arr.forEach(function (t) {
         if (!t || typeof t !== "object") return;
@@ -788,11 +847,255 @@
     };
   }
 
-  // Tool cURLs and webhook URLs may carry API keys / tokens / Basic-auth headers
-  // verbatim, so any exported tool or webhook marks the file as credential-bearing.
-  function hasCredentials(tools, webhooks) {
-    return PHASES.some(function (p) { return ((tools || {})[p] || []).length; }) ||
-      ((webhooks || []).length > 0);
+  // containsCredentials: true when what the file really carries looks like a
+  // secret -- a credential-named header/query/body row or field with a literal
+  // value (Authorization, api_key, token, secret, password, ...), an
+  // "Authorization"-style value (Bearer / Basic ...), a URL with user:password@
+  // or a key/token/secret/signature query parameter, or a long opaque token in a
+  // URL path (Slack-style hook URLs). A row that only references a variable
+  // ({{x}}, custom_args.x) is not a secret. Webhook HEADERS are never exported
+  // (only counted), so they don't count here. When unsure it says yes.
+  var CRED_NAME = /(^|[^a-z])(auth|authorization|token|secret|password|passwd|pwd|api[-_ ]?key|apikey|access[-_ ]?key|private[-_ ]?key|signature|session|cookie|credentials?|bearer|client[-_ ]?secret)([^a-z]|$)/i;
+  var CRED_TRIVIAL = /^(none|null|undefined|false|true|no|off|on|basic|bearer|token|api[-_ ]?key|oauth2?|header|query|body)$/i;
+  function credRef(v) {
+    var s2 = String(v).trim();
+    return /^\{\{[^}]*\}\}$/.test(s2) || /^(custom_args|call_data|platform_analysis|client_analysis|tool_output|variables?|dynamic_variables?)\.[\w.]+$/.test(s2);
+  }
+
+  // ---- ONE credential pattern, shared by export redaction, hasCredentials and
+  // (via window.MagicPort) the import side.
+  // isSecretName: a header / query / body / object key whose NAME says it holds a
+  // credential. Case-, "-", "_", " " and "." insensitive. Names that only
+  // DESCRIBE a credential (auth_type, token_url, max_tokens, secret_name, ...)
+  // are not secrets.
+  var SECRET_PLACEHOLDER = "[[PP-SECRET-REMOVED]]";
+  var SECRET_NAME_SUB = /(authorization|cookie|apikey|apisecret|apitoken|accesskey|clientkey|clientsecret|secret|token|password|passwd|passphrase|signature|privatekey|subscriptionkey|functionskey|securitytoken|credential|bearer|sessionid|sessionkey|sessiontoken|authkey|hmac)/;
+  var SECRET_NAME_EXACT = /^(x)?(auth|pwd|sig|session)$/;
+  var SECRET_NAME_NOT = /(type|types|count|limit|length|expiry|expires|expiresin|expiresat|ttl|timeout|url|uri|endpoint|enabled|required|name|header|headername|mode|method|location|placement|field|path|format|provider|scheme|version)$/;
+  function isSecretName(name) {
+    var raw = String(name == null ? "" : name).trim().toLowerCase();
+    if (!raw) return false;
+    var n = raw.replace(/[-_ .]/g, "");
+    if (!n || /tokens/.test(n) || SECRET_NAME_NOT.test(n)) return false;
+    if (/^(is|has|use|uses|enable|include|max|min|num)([-_ .]|$)/.test(raw) || /^(max|min|num)/.test(n)) return false;
+    return SECRET_NAME_SUB.test(n) || SECRET_NAME_EXACT.test(n);
+  }
+  // A value that is only a variable / template reference ({{x}}, custom_args.x,
+  // "Bearer {{token}}", a $.json.path) carries no secret of its own.
+  function secretVarOnly(v) {
+    var s2 = String(v == null ? "" : v).trim();
+    if (credRef(s2) || /^\$[.\[]/.test(s2)) return true;
+    var rest = s2.replace(/\{\{[^}]*\}\}/g, "").trim();
+    if (rest === s2) return false;
+    rest = rest.replace(/^(bearer|basic|token|digest|apikey|api-key)\b/i, "").trim();
+    return rest === "";
+  }
+  // The value itself looks like a credential, whatever its key is called.
+  var SECRET_VALUE_RES = [
+    /\b(sk|pk|rk)_(live|test)_[0-9A-Za-z]{6,}/,
+    /\beyJ[A-Za-z0-9_\-]{5,}\.eyJ[A-Za-z0-9_\-]{5,}\./,
+    /\b(AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b/,
+    /\bgh[pousr]_[A-Za-z0-9]{30,}/,
+    /\bxox[abposr]-[A-Za-z0-9\-]{10,}/,
+    /\bAIza[0-9A-Za-z_\-]{30,}/
+  ];
+  function looksSecretValue(v) {
+    if (typeof v !== "string") return false;
+    var s2 = v.trim();
+    if (!s2 || s2 === SECRET_PLACEHOLDER) return false;
+    var m = /^(bearer|basic|token|digest|apikey|api-key|hmac[\w\-]*|aws4-hmac-sha256)\s+(\S.*)$/i.exec(s2);
+    if (m && !secretVarOnly(s2) && m[2].trim() !== SECRET_PLACEHOLDER && !/^\{\{/.test(m[2].trim())) return true;
+    m = /^[a-z][a-z0-9+.\-]*:\/\//i.test(s2) ? null : /^([A-Za-z][\w\-]*)\s*:\s*(\S.*)$/.exec(s2);   // a header line "Authorization: ..."
+    if (m && isSecretName(m[1]) &&
+        !secretVarOnly(m[2]) && m[2].trim() !== SECRET_PLACEHOLDER && !CRED_TRIVIAL.test(m[2].trim())) return true;
+    return SECRET_VALUE_RES.some(function (re) { return re.test(s2); });
+  }
+  function credName(k) { return !!k && (isSecretName(k) || CRED_NAME.test(k)); }
+  function credUrl(u) {
+    var s2 = String(u).split(SECRET_PLACEHOLDER).join("");
+    if (/[a-z][a-z0-9+.\-]*:\/\/[^\/\s:@]+:[^\/\s@]+@/i.test(s2)) return true;
+    if (/[?&](api[-_]?key|apikey|key|token|access[-_]?token|auth|secret|signature|sig|password|pwd)=[^&#\s{]+/i.test(s2)) return true;
+    if (urlSecretParams(s2).length) return true;
+    var path = s2.replace(/^[a-z][a-z0-9+.\-]*:\/\/[^\/]*/i, "").split(/[?#]/)[0];
+    return path.split("/").some(function (seg) { return seg.length >= 20 && /^[A-Za-z0-9_]+$/.test(seg) && /[A-Za-z]/.test(seg) && /\d/.test(seg); });
+  }
+  function credText(v) {
+    var s2 = String(v).trim();
+    if (!s2) return false;
+    if (/^(bearer|basic|token|apikey|api-key)\s+[^\s{]{6,}/i.test(s2)) return true;
+    if (looksSecretValue(s2)) return true;
+    return /^[a-z][a-z0-9+.\-]*:\/\//i.test(s2) && credUrl(s2);
+  }
+  function credIn(node, keyName, seen) {
+    if (node == null) return false;
+    if (typeof node === "number") return false;   // a timeout / count, never a secret
+    if (typeof node === "string") {
+      var sv = node.trim();
+      if (credText(sv)) return true;
+      return !!keyName && credName(keyName) && (sv.length >= 4 || isSecretName(keyName)) && sv !== SECRET_PLACEHOLDER &&
+        !CRED_TRIVIAL.test(sv) && !credRef(sv) && !secretVarOnly(sv);
+    }
+    if (typeof node !== "object") return false;
+    seen = seen || new Set();
+    if (seen.has(node)) return false; seen.add(node);
+    if (Array.isArray(node)) return node.some(function (x) { return credIn(x, keyName, seen); });
+    // a row {key|name: "Authorization", value: "..."} (a variable row is a reference)
+    var rowName = strOr(node.key) || strOr(node.name) || strOr(node.header);
+    var rowKind = norm(node.kind || node.type);
+    if (rowName && credName(rowName) && own(node, "value") && !/^(variable|custom_variable|var|jq)$/.test(rowKind) &&
+        typeof node.value === "string" && credIn(node.value, rowName, seen)) return true;
+    return Object.keys(node).some(function (k) {
+      if (k === "value" && rowName) return credText(node.value);
+      return credIn(node[k], k, seen);
+    });
+  }
+  function hasCredentials(tools, webhooks, extra) {
+    var anyTool = PHASES.some(function (p) {
+      return ((tools || {})[p] || []).some(function (t) { return isObj(t) && (credUrl(t.url || "") || credIn(t.raw, "", null)); });
+    });
+    if (anyTool) return true;
+    if ((webhooks || []).some(function (w) { return isObj(w) && credUrl(w.url || ""); })) return true;
+    return extra != null && credIn(extra, "", null);
+  }
+
+  // ---- Export redaction (opt-in): secret VALUES -> SECRET_PLACEHOLDER ---------
+  // Exports are full copies by default. This runs only when opts.redactSecrets
+  // === true is passed (no caller does today). Keys, structure, row order and everything else stay as they are, so the
+  // import still recreates every tool / webhook (with the placeholder value).
+  function isUrlText(s2) { return /^[a-z][a-z0-9+.\-]*:\/\//i.test(String(s2).trim()); }
+  function safeDecode(s2) { try { return decodeURIComponent(String(s2).replace(/\+/g, " ")); } catch (e) { return String(s2); }}
+  // The query parameters of a URL that carry a secret: [{i, name}] (i = index
+  // of the "&"-separated part).
+  function urlSecretParams(u) {
+    var s2 = String(u == null ? "" : u), q = s2.split("#")[0], qi = q.indexOf("?");
+    if (qi < 0) return [];
+    var out = [];
+    q.slice(qi + 1).split("&").forEach(function (part, i) {
+      var eq = part.indexOf("=");
+      if (eq < 0) return;
+      var name = safeDecode(part.slice(0, eq)), val = safeDecode(part.slice(eq + 1)).trim();
+      if (!val || val === SECRET_PLACEHOLDER || secretVarOnly(val)) return;
+      if ((isSecretName(name) || /^(key|code)$/i.test(name.trim())) && !CRED_TRIVIAL.test(val)) out.push({ i: i, name: name });
+      else if (looksSecretValue(val)) out.push({ i: i, name: name });
+    });
+    return out;
+  }
+  // A URL with its user:password@ removed and each secret query value replaced
+  // (the parameter name is kept). add(what) records each removal.
+  function redactUrl(u, add) {
+    var s2 = String(u);
+    add = add || function () {};
+    var m = /^(\s*[a-z][a-z0-9+.\-]*:\/\/)([^\/?#\s]*@)/i.exec(s2);
+    if (m) { s2 = m[1] + s2.slice(m[0].length); add("URL user:password"); }
+    var hits = urlSecretParams(s2);
+    if (!hits.length) return s2;
+    var hashAt = s2.indexOf("#"), frag = hashAt < 0 ? "" : s2.slice(hashAt), q = hashAt < 0 ? s2 : s2.slice(0, hashAt);
+    var qi = q.indexOf("?"), parts = q.slice(qi + 1).split("&");
+    hits.forEach(function (h) {
+      var p = parts[h.i], eq = p.indexOf("=");
+      parts[h.i] = p.slice(0, eq + 1) + SECRET_PLACEHOLDER;
+      add("URL query " + h.name);
+    });
+    return q.slice(0, qi + 1) + parts.join("&") + frag;
+  }
+  var RED_SECTION = { headers: "header", header: "header", request_headers: "header", query: "query", query_params: "query",
+    queryparams: "query", params: "query", body: "body", request_body: "body", requestbody: "body", payload: "body",
+    body_schema: "body", path: "path", path_params: "path", pathparams: "path" };
+  var RED_ROW_NAME = ["key", "name", "header", "param", "field"];
+  var RED_ROW_VALUE = ["value", "val", "default", "example"];
+  var RED_SKIP = /^(output_?mapping|response_?mapping)$/i;   // jq paths into the RESPONSE, never secrets
+  function redactWalker(add) {
+    // name: the key/row name tested against isSecretName ("" = test the value's
+    // shape only); label: how the removal is listed (defaults to name).
+    function str(s2, name, where, label) {
+      var t = s2.trim();
+      label = label || name;
+      if (!t || t === SECRET_PLACEHOLDER) return s2;
+      if (name && isSecretName(name) && !CRED_TRIVIAL.test(t) && !secretVarOnly(t)) {
+        add(where + " " + label); return SECRET_PLACEHOLDER;
+      }
+      if (isUrlText(t)) return redactUrl(s2, function (w) { add(w); });
+      if (/^[\[{]/.test(t)) {   // JSON text (a JSON body row, a stored body template)
+        var parsed; try { parsed = JSON.parse(t); } catch (e) { parsed = undefined; }
+        if (parsed && typeof parsed === "object") {
+          var n0 = count;
+          var out = walk(parsed, "", where);
+          if (count !== n0) return JSON.stringify(out);
+          return s2;
+        }
+      }
+      if (looksSecretValue(t)) { add(where + " " + (label || "value") + " (looks like a key/token)"); return SECRET_PLACEHOLDER; }
+      return s2;
+    }
+    var count = 0;
+    function walk(node, name, where) {
+      if (typeof node === "string") return str(node, name, where);
+      if (!node || typeof node !== "object") return node;
+      if (Array.isArray(node)) {
+        for (var i = 0; i < node.length; i++) node[i] = walk(node[i], name, where);
+        return node;
+      }
+      var rowName = "";
+      RED_ROW_NAME.forEach(function (f) { if (!rowName && typeof node[f] === "string") rowName = node[f].trim(); });
+      var isRow = !!rowName && RED_ROW_VALUE.some(function (f) { return own(node, f); });
+      var kind = norm(node.kind || node.type);
+      var refRow = /^(variable|custom_variable|customvariable|var|jq)$/.test(kind);
+      Object.keys(node).forEach(function (k) {
+        if (RED_SKIP.test(k)) return;
+        var v = node[k];
+        if (isRow && RED_ROW_NAME.indexOf(k) !== -1 && typeof v === "string") return;   // the row's own name
+        var sec = own(RED_SECTION, k.toLowerCase()) ? RED_SECTION[k.toLowerCase()] : where;
+        var nm = (isRow && RED_ROW_VALUE.indexOf(k) !== -1) ? (refRow ? "" : rowName) : k;
+        var label = (isRow && RED_ROW_VALUE.indexOf(k) !== -1) ? rowName : k;
+        if (typeof v === "string") node[k] = str(v, nm, sec, label);
+        else if (v && typeof v === "object") node[k] = walk(v, Array.isArray(v) ? nm : "", sec);
+      });
+      return node;
+    }
+    return {
+      walk: function (node, where) { return walk(node, "", where || "field"); },
+      bump: function () { count++; }
+    };
+  }
+  // A redacted COPY of an export config: secret values replaced, the removals
+  // listed (no values) in config.secretsRemoved, and containsCredentials
+  // recomputed from what remains.
+  function redactExportConfig(config) {
+    var c = clone(config);
+    if (!isObj(c)) return c;
+    var removed = [], seenItem = Object.create(null), prefix = "", walker;
+    function add(what) {
+      walker.bump();
+      var item = prefix + ": " + what;
+      if (!seenItem[item]) { seenItem[item] = 1; removed.push(item); }
+    }
+    walker = redactWalker(add);
+    var data = isObj(c.data) ? c.data : {};
+    var tools = isObj(data.tools) ? data.tools : {};
+    PHASES.forEach(function (p) {
+      (Array.isArray(tools[p]) ? tools[p] : []).forEach(function (t) {
+        if (!isObj(t)) return;
+        prefix = "tool " + (t.name || "(unnamed)") + " (" + p + ")";
+        if (typeof t.url === "string") t.url = redactUrl(t.url, add);
+        if (t.raw != null) t.raw = walker.walk(t.raw, "field");
+      });
+    });
+    (Array.isArray(data.events) ? data.events : []).forEach(function (w, i) {
+      if (!isObj(w)) return;
+      prefix = "webhook " + (w.name || "#" + (i + 1));
+      if (typeof w.url === "string") w.url = redactUrl(w.url, add);
+      Object.keys(w).forEach(function (k) { if (k !== "url" && w[k] && typeof w[k] === "object") w[k] = walker.walk(w[k], "field"); });
+    });
+    var isD2 = isObj(c.source) && normPlatform(c.source.platform) === DASH2;
+    if (data.callConfig != null) { prefix = "call settings"; data.callConfig = walker.walk(data.callConfig, "field"); }
+    if (isObj(c.source) && typeof c.source.url === "string") { prefix = "source page"; c.source.url = redactUrl(c.source.url, add); }
+    // Notes may quote a webhook / tool URL: never carry its secret there.
+    if (Array.isArray(c.notes)) c.notes = c.notes.map(function (n) {
+      return typeof n === "string" ? n.replace(/[a-z][a-z0-9+.\-]*:\/\/[^\s'"]+/gi, function (u) { return redactUrl(u); }) : n;
+    });
+    c.secretsRemoved = removed;
+    c.containsCredentials = !!hasCredentials(tools, data.events, isD2 ? data.callConfig : undefined);
+    return c;
   }
 
   // ============================================================ 2-field SOURCE
@@ -828,7 +1131,8 @@
   function urlPath(u) { return String(u || "").split(/[?#]/)[0]; }
   function urlParam(u, name) {
     var m = String(u || "").match(new RegExp("[?&]" + name + "=([^&#]*)", "i"));
-    return m ? decodeURIComponent(m[1]) : "";
+    if (!m) return "";
+    try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }   // a malformed %-escape: the raw text
   }
   // /v1/voiceagents/<id> with no further path (not compatible-voices / language-catalog).
   function d2AgentUrlId(u) {
@@ -1216,6 +1520,7 @@
     (Array.isArray(agent.variable_schema) ? agent.variable_schema : []).forEach(function (v) {
       var name = isObj(v) ? (strOr(v.key) || strOr(v.name)) : strOr(v);
       if (!name || seenVar[name]) return; seenVar[name] = 1;
+      if (isBackendVar(name)) return;   // sent by the backend on every call: never exported
       var t = isObj(v) ? norm(v.type) : "";
       var type = t === "date" ? "Date" : "String";
       if (t && t !== "date" && t !== "string")
@@ -1273,7 +1578,8 @@
         host: location.host,
         exportedAt: new Date().toISOString()
       },
-      containsCredentials: hasCredentials(tools, ev.events) || ev.hasHeaders,
+      // webhook headers are not exported (only counted in the notes)
+      containsCredentials: hasCredentials(tools, ev.events, ac),
       data: {
         promptFiles: (opts.promptFiles || []).map(function (f) { return f.name; }),
         variables: vars,
@@ -1299,10 +1605,17 @@
   // ------------------------------------------------------------------ build config
   // promptFiles = [{name, content}] of the prompt .md files (from content.js).
   // captures    = array of captured JSON payloads (content.js `captured`).
+  // The file carries tool / webhook credentials as-is (owner decision: always
+  // a full copy, as in v4.5.1). opts.redactSecrets === true replaces secret
+  // values with SECRET_PLACEHOLDER and lists them in secretsRemoved (unused).
+  function exportResult(res, opts) {
+    if (res && res.ok && res.config && opts && opts.redactSecrets === true) res.config = redactExportConfig(res.config);
+    return res;
+  }
   function buildConfig(opts) {
     opts = opts || {};
     var platform = opts.platform || hostPlatform();
-    if (normPlatform(platform) === DASH2) return buildConfigDash2(opts);
+    if (normPlatform(platform) === DASH2) return exportResult(buildConfigDash2(opts), opts);
     var captures = opts.captures || [];
     var botIdWanted = strOr(opts.botId);
     var agent = opts.agent || pickAgent(captures, botIdWanted);
@@ -1311,7 +1624,7 @@
 
     var ident = botIdentity(agent);
     agent = activeVersionView(agent);   // several versions: export the ACTIVE one
-    var vars = extractVariables(agent);
+    var vars = extractVariables(agent).filter(function (v) { return !(v && isBackendVar(v.name)); });   // backend-sent: never exported
     var lv = extractLanguageVoice(agent);
     var analysis = extractAnalysis(agent);
     var webhooks = extractWebhooks(agent);
@@ -1320,7 +1633,7 @@
     // additional_languages (3rd+ beyond primary/secondary) is intentionally not
     // captured — Raj: "no need to capture this" (spec = primary + secondary only).
 
-    var containsCredentials = hasCredentials(tools, webhooks);
+    var containsCredentials = hasCredentials({ pre_call: tools.pre_call, on_call: tools.on_call, post_call: tools.post_call }, webhooks);
 
     var config = {
       magicport: { format: FORMAT, pluginVersion: (opts.pluginVersion || buildVersion()) },
@@ -1358,12 +1671,16 @@
     });
     webhooks.forEach(function (w) { if (w.headerCount) config.notes.push(webhookHeaderNote(w)); });
 
-    return { ok: true, config: config };
+    return exportResult({ ok: true, config: config }, opts);
   }
 
   // Assemble the downloadable Magic Port ZIP: the existing prompt .md files +
   // magicport.json. Reuses PPZip.
-  function buildZipFiles(config, promptFiles) {
+  // The config is written as given (full copy). opts.redactSecrets === true
+  // redacts a config that isn't redacted yet.
+  function buildZipFiles(config, promptFiles, opts) {
+    if (opts && opts.redactSecrets === true && isObj(config) && !Array.isArray(config.secretsRemoved)) config = redactExportConfig(config);
+    var removed = Array.isArray(config.secretsRemoved) ? config.secretsRemoved : [];
     var files = (promptFiles || []).slice();
     files.push({ name: CONFIG_NAME, content: JSON.stringify(config, null, 2) });
     // A short, human-readable manifest so the zip is self-describing.
@@ -1373,9 +1690,16 @@
         "PromptPort — Magic Port export\n" +
         "Bot: " + (config.source.botName || "(unnamed)") + "  [" + layoutLabel(config.source.platform) + "]\n" +
         "Exported: " + config.source.exportedAt + "\n\n" +
+        (removed.length
+          ? "SECRETS REMOVED: " + removed.length + " credential value(s) were replaced with " + SECRET_PLACEHOLDER + "\n" +
+            "(the file does not contain them):\n" +
+            removed.map(function (r) { return "  - " + r + "\n"; }).join("") +
+            "After migrating, re-enter these on the destination bot (tool headers / query /\n" +
+            "body, webhook URLs), or export again with \"Include secrets\" ticked.\n\n"
+          : "") +
         (config.containsCredentials
-          ? "⚠ CONTAINS CREDENTIALS: tool cURLs and/or webhook URLs may include API keys,\n" +
-            "tokens or Basic-auth headers, stored as-is. Handle this file like a secret.\n\n"
+          ? "⚠ CONTAINS CREDENTIALS: tool cURLs and/or webhook URLs include what looks like\n" +
+            "API keys, tokens or Basic-auth headers, stored as-is. Handle this file like a secret.\n\n"
           : "") +
         "This archive holds the full bot config (magicport.json) plus the prompt\n" +
         "buckets as .md. Import it with PromptPort on the destination bot.\n"
@@ -1416,6 +1740,31 @@
     });
     return c;
   }
+  // Special handling, Ringg → Rezolv voicebot only (Raj, 2026-12-07): this
+  // callback on the Ringg bot must become the voicebot webhook on Rezolv.
+  // Matched loosely (v5.9.2): http or https, any letter case, trailing "/"s,
+  // spaces around it; a query string is kept on the new address, a #part dropped.
+  var GATEWAY_HOST = "external-gateway.gorezolv.com";
+  var GREENBOT_PATH = "/api/v1/rezolv/greenbot/callback/voicebot", VOICEBOT_PATH = "/api/v1/rezolv/voicebot/webhook";
+  var RINGG_GREENBOT_CALLBACK = "https://" + GATEWAY_HOST + GREENBOT_PATH;
+  var REZOLV_VOICEBOT_WEBHOOK = "https://" + GATEWAY_HOST + VOICEBOT_PATH;
+  function gatewayParts(url) {
+    var m = /^https?:\/\/([^\/?#]+)(\/[^?#]*?)\/*(\?[^#]*)?(?:#.*)?$/i.exec(String(url == null ? "" : url).trim());
+    if (!m || m[1].toLowerCase() !== GATEWAY_HOST) return null;
+    return { path: m[2].toLowerCase(), query: m[3] && m[3] !== "?" ? m[3] : "" };
+  }
+  function isRinggGreenbotCallback(url) { var g = gatewayParts(url); return !!g && g.path === GREENBOT_PATH; }
+  function isRezolvVoicebotWebhook(url) { var g = gatewayParts(url); return !!g && g.path === VOICEBOT_PATH; }
+  // One key per voicebot-webhook address (same path and query = same webhook);
+  // "" for any other URL.
+  function voicebotWebhookKey(url) { var g = gatewayParts(url); return g && g.path === VOICEBOT_PATH ? "vb" + g.query : ""; }
+  // The webhook address written on the destination (the same rule the import
+  // applies; the confirm screen shows it too).
+  function webhookUrlForDest(url, srcPlatform, destPlatform) {
+    if (!(normPlatform(srcPlatform) === DASH5 && normPlatform(destPlatform) === DASH2)) return url;
+    var g = gatewayParts(url);
+    return g && g.path === GREENBOT_PATH ? REZOLV_VOICEBOT_WEBHOOK + g.query : url;
+  }
   function mapForDestination(config, destPlatform) {
     destPlatform = normPlatform(destPlatform);   // accept legacy names from older builds/tests
     var notes = [];
@@ -1426,7 +1775,9 @@
     var data = isObj(config.data) ? config.data : {};
     var lv = isObj(data.languageVoice) ? data.languageVoice : {};
     var dataTools = isObj(data.tools) ? data.tools : {};
-    var dataVars = listOf(data.variables), dataEvents = listOf(data.events);
+    // mobile_number is sent by the backend on every call (Raj, 2026-12-08): never
+    // created by Magic Port, even from an older file that still lists it.
+    var dataVars = listOf(data.variables).filter(function (v) { return !(isObj(v) && isBackendVar(v.name)); }), dataEvents = listOf(data.events);
     var an0 = isObj(data.customAnalysis) ? data.customAnalysis : { prompt: "", keys: [] };
     var anKeys = listOf(an0.keys);
     // A damaged / hand-edited file: entries without a text name can't be created
@@ -1447,7 +1798,7 @@
       // A URL with no scheme gets https:// (see dash2ToolUrl). Applied to a
       // shallow COPY of each tool (top-level .url wins in extractToolParts), so
       // the parsed config / export zip are never modified.
-      var fixedTools = {};
+      var fixedTools = Object.create(null);
       Object.keys(dataTools).forEach(function (ph) {
         var lst = dataTools[ph];
         if (!Array.isArray(lst)) { fixedTools[ph] = lst; return; }
@@ -1535,9 +1886,10 @@
         out.variables.push({ name: v.name, type: v.type || "String" });
       }
     });
-    // Direction rule: on a Dash2 destination, ensure mobile_number + callee_name exist.
+    // Direction rule: on a Dash2 destination, ensure callee_name exists
+    // (mobile_number is sent by the backend — not added by Magic Port).
     if (destPlatform === DASH2) {
-      ["mobile_number", "callee_name"].forEach(function (n) {
+      ["callee_name"].forEach(function (n) {
         if (!out.variables.some(function (v) { return v.name === n; })) {
           out.variables.push({ name: n, type: "String" });
           notes.push("Added system variable '" + n + "' (required on this dashboard).");
@@ -1568,13 +1920,27 @@
 
     // Events
     dataEvents.forEach(function (w) {
-      var events;
+      var events, url = w.url;
       if (destPlatform === DASH2) {
-        events = enforceDash2AllEvents(w.events);   // Raj: always all 3
+        events = enforceDash2AllEvents();   // Raj: always all 3, whatever the source had
+        // Ringg → Rezolv voicebot (QA or production): Rezolv's greenbot callback
+        // becomes its voicebot webhook (Raj, 2026-12-07).
+        var newUrl = webhookUrlForDest(url, src, destPlatform);
+        if (newUrl !== url) {
+          url = newUrl;
+          notes.push("Webhook '" + (w.name || "(unnamed)") + "': the Ringg greenbot callback was set to " + newUrl + " (the Rezolv voicebot webhook).");
+        }
       } else {
         events = (Array.isArray(w.events) ? w.events : []);
       }
-      out.events.push({ url: w.url, method: w.method || "POST", events: events });
+      // The swap can make two webhooks with the same address (the Ringg bot
+      // already had the Rezolv voicebot webhook too): keep one, never create twice.
+      var vk = destPlatform === DASH2 && normPlatform(src) === DASH5 ? voicebotWebhookKey(url) : "";
+      if (vk && out.events.some(function (o) { return voicebotWebhookKey(o.url) === vk; })) {
+        notes.push("Webhook '" + (w.name || "(unnamed)") + "': same address as another webhook after the change (" + url + ") — added once.");
+        return;
+      }
+      out.events.push({ url: url, method: w.method || "POST", name: typeof w.name === "string" ? w.name : "", events: events });
     });
 
     // Tools: phase-match; flag phases the destination can't accept (e.g. Dash2
@@ -1612,11 +1978,18 @@
     CONFIG_NAME: CONFIG_NAME,
     DASH5: DASH5, DASH2: DASH2,
     normPlatform: normPlatform, layoutLabel: layoutLabel,
-    hostPlatform: hostPlatform,
+    hostPlatform: hostPlatform, webhookUrlForDest: webhookUrlForDest, voicebotWebhookKey: voicebotWebhookKey, langToName: langToName,
     // extraction
     pickAgent: pickAgent,
     buildConfig: buildConfig,
     buildZipFiles: buildZipFiles,
+    // credentials: one shared pattern (export redaction + import checks)
+    SECRET_PLACEHOLDER: SECRET_PLACEHOLDER,
+    isSecretName: isSecretName,
+    looksSecretValue: looksSecretValue,
+    hasCredentials: hasCredentials,
+    redactUrl: redactUrl,
+    redactExportConfig: redactExportConfig,
     // mapping / validation
     mapForDestination: mapForDestination,
     extractToolParts: extractToolParts,
@@ -1625,7 +1998,6 @@
     dash2ToolUrlNote: dash2ToolUrlNote,
     dash2ToolUrlWarnNote: dash2ToolUrlWarnNote,
     mapKeyTypeDash5ToDash2: mapKeyTypeDash5ToDash2,
-    mapVarTypeDash5ToDash2: mapVarTypeDash5ToDash2,
     enforceDash2AllEvents: enforceDash2AllEvents,
     verifyVariables: verifyVariables,
     verifyKeyTypes: verifyKeyTypes,

@@ -13,9 +13,19 @@
  *   - only .md / .markdown / .txt / .json entries are inflated; other entries
  *     are listed in .skipped ("not a prompt file") without being read;
  *   - at most MAX_ENTRIES central-directory records;
- *   - each entry ≤ MAX_ENTRY bytes inflated, all entries together ≤ MAX_TOTAL;
- *   - two directory records pointing at the same local entry (overlapping-entry
- *     "zip bomb") are rejected — the duplicate is skipped;
+ *   - decompression bombs: inflating streams chunk by chunk and is cancelled
+ *     as soon as an entry passes MAX_ENTRY bytes or the whole read passes
+ *     MAX_TOTAL — whatever sizes the directory claims. MAX_TOTAL is ONE work
+ *     budget: every inflated byte and every CRC-checked stored byte counts,
+ *     whether the entry is then kept or skipped (too large / damaged);
+ *   - two directory records naming the exact same local offset are read once
+ *     (the duplicate is skipped); an entry whose data bytes overlap bytes
+ *     already used by another entry is skipped as damaged (so one compressed
+ *     blob can't be inflated over and over through many headers);
+ *   - more than a few damaged / too-large entries end the read with an error;
+ *   - entry names over MAX_NAME bytes are skipped ("name too long") and
+ *     reported with a shortened name;
+ *   - ZIP64 archives are refused with a clear message (not parsed);
  *   - a damaged / encrypted / binary entry is skipped (listed), never fatal on
  *     its own: the good files in the same zip still import.
  * The same ArrayBuffer is parsed once — later calls share the first result.
@@ -26,6 +36,8 @@
   var MAX_ENTRY = 20 * 1024 * 1024;
   var MAX_TOTAL = 50 * 1024 * 1024;
   var MAX_ENTRIES = 2000;
+  var MAX_NAME = 255;   // bytes; longer entry names are skipped
+  var MAX_BAD = 8;      // damaged / too-large entries before the read gives up
   var TEXT_ENTRY = /\.(md|markdown|txt|json)$/i;
 
   function u16(dv, o) { return dv.getUint16(o, true); }
@@ -49,7 +61,8 @@
   }
 
   function TooLarge() { var e = new Error("too large"); e.tooLarge = true; return e; }
-  async function inflateRaw(bytes, max) {
+  // meter.n is charged with every inflated byte, also when this throws.
+  async function inflateRaw(bytes, max, meter) {
     if (typeof DecompressionStream === "undefined") {
       throw new Error("This browser can't decompress the zip. Re-zip without compression, or use the zip the exporter produced.");
     }
@@ -60,6 +73,7 @@
       var r = await reader.read();
       if (r.done) break;
       total += r.value.length;
+      if (meter) meter.n += r.value.length;
       if (max != null && total > max) { try { reader.cancel(); } catch (e) {} throw TooLarge(); }   // stop early: the entry lied about its size
       chunks.push(r.value);
     }
@@ -68,13 +82,36 @@
     return out;
   }
 
-  // Text that is really a binary file (image, PDF, Office document) read as text.
+  // Text that is really a binary file (image, PDF, Office document) read as text:
+  // any NUL, or more than 1% C0 control characters (tab / line breaks / form
+  // feed excepted). U+FFFD is not counted: a text file with a few stray
+  // replacement characters (or legitimately containing them) is still text.
   function looksBinary(t) {
     t = String(t || "");
     if (t.indexOf("\u0000") !== -1) return true;
-    var bad = (t.match(/�/g) || []).length;
-    return bad >= 8 || (bad > 0 && bad / t.length > 0.01);
+    if (!t.length) return false;
+    var ctl = (t.match(/[\u0001-\u0008\u000B\u000E-\u001F\u007F]/g) || []).length;
+    return ctl > 0 && ctl / t.length > 0.01;
   }
+
+  // File names without flag bit 11 are CP437 (the original IBM PC code page)
+  // by the zip spec. TextDecoder has no CP437, so the upper half is mapped here.
+  var CP437_HI =
+    "\u00C7\u00FC\u00E9\u00E2\u00E4\u00E0\u00E5\u00E7\u00EA\u00EB\u00E8\u00EF\u00EE\u00EC\u00C4\u00C5" +
+    "\u00C9\u00E6\u00C6\u00F4\u00F6\u00F2\u00FB\u00F9\u00FF\u00D6\u00DC\u00A2\u00A3\u00A5\u20A7\u0192" +
+    "\u00E1\u00ED\u00F3\u00FA\u00F1\u00D1\u00AA\u00BA\u00BF\u2310\u00AC\u00BD\u00BC\u00A1\u00AB\u00BB" +
+    "\u2591\u2592\u2593\u2502\u2524\u2561\u2562\u2556\u2555\u2563\u2551\u2557\u255D\u255C\u255B\u2510" +
+    "\u2514\u2534\u252C\u251C\u2500\u253C\u255E\u255F\u255A\u2554\u2569\u2566\u2560\u2550\u256C\u2567" +
+    "\u2568\u2564\u2565\u2559\u2558\u2552\u2553\u256B\u256A\u2518\u250C\u2588\u2584\u258C\u2590\u2580" +
+    "\u03B1\u00DF\u0393\u03C0\u03A3\u03C3\u00B5\u03C4\u03A6\u0398\u03A9\u03B4\u221E\u03C6\u03B5\u2229" +
+    "\u2261\u00B1\u2265\u2264\u2320\u2321\u00F7\u2248\u00B0\u2219\u00B7\u221A\u207F\u00B2\u25A0\u00A0";
+  function decodeCp437(b) {
+    var s = "";
+    for (var i = 0; i < b.length; i++) s += b[i] < 0x80 ? String.fromCharCode(b[i]) : CP437_HI.charAt(b[i] - 0x80);
+    return s;
+  }
+  function hasHighByte(b) { for (var i = 0; i < b.length; i++) if (b[i] >= 0x80) return true; return false; }
+  function zip64Error() { return new Error("ZIP64 archives aren't supported. Re-zip the files with a standard zip tool (or use the zip the exporter produced) and try again."); }
 
   // Decode an entry: honour a UTF-8 / UTF-16LE / UTF-16BE byte-order mark; a
   // BOM-less file whose odd (or even) bytes are all NUL is UTF-16 too.
@@ -117,6 +154,10 @@
       var commentLen = u16(dv, i + 20);
       if (i + 22 + commentLen !== n) continue;
       var count = u16(dv, i + 10), cdSize = u32(dv, i + 12), cdOffset = u32(dv, i + 16);
+      // ZIP64: the classic record holds sentinels and/or a ZIP64 end-of-central-
+      // directory locator sits right before it.
+      if (count === 0xFFFF || u16(dv, i + 8) === 0xFFFF || cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF ||
+          (i >= 20 && u32(dv, i - 20) === 0x07064b50)) return -4;
       // A valid EMPTY zip: no records, its (empty) directory right before this
       // record. Remembered, but a real directory further back still wins.
       if (count === 0) { if (cdSize === 0 && cdOffset === i && emptyAt < 0) emptyAt = i; continue; }
@@ -138,14 +179,24 @@
     var eocd = n >= 22 ? findEocd(dv, n) : -1;
     if (eocd === -1) throw new Error("Not a valid .zip file (no end-of-central-directory record).");
     if (eocd === -3) throw new Error("This zip is empty — it holds no files. Choose the zip the exporter produced.");
+    if (eocd === -4) throw zip64Error();
     if (eocd === -2) throw new Error("The zip looks damaged (its file list points outside the file). Re-export or re-zip it and try again.");
 
     var count = u16(dv, eocd + 10);
     var cdOffset = u32(dv, eocd + 16);
 
-    var out = [], skipped = [], parsed = 0, total = 0, seenLocal = {};
+    var out = [], skipped = [], parsed = 0, seenLocal = {};
+    var work = { n: 0 };   // bytes inflated / CRC-checked so far (MAX_TOTAL budget)
+    var used = [];         // [start, end) data ranges already read
+    var badCount = 0;
+    var tooBig = function () { return new Error("This zip is too large to import (over " + (MAX_TOTAL / 1048576) + " MB once unpacked)."); };
+    // A damaged / too-large entry is skipped; too many of them end the read.
+    var bad = function (name, why) {
+      skipped.push({ name: name, why: why });
+      if (++badCount >= MAX_BAD) throw new Error("The zip looks damaged — too many of its files couldn't be read. Re-export or re-zip it and try again.");
+    };
     var p = cdOffset;
-    var nameDec = new TextDecoder("utf-8");
+    var nameDec = new TextDecoder("utf-8");   // names with flag bit 11 (UTF-8) set
 
     for (var e = 0; e < count; e++) {
       if (p + 46 > eocd || u32(dv, p) !== 0x02014b50) break; // central dir header
@@ -159,9 +210,25 @@
       var extraLen = u16(dv, p + 30);
       var commentLen = u16(dv, p + 32);
       var localOff = u32(dv, p + 42);
+      if (compSize === 0xFFFFFFFF || rawSize === 0xFFFFFFFF || localOff === 0xFFFFFFFF) throw zip64Error();
       if (p + 46 + nameLen > n) break;
+      if (nameLen > MAX_NAME) {
+        skipped.push({ name: nameDec.decode(bytes.subarray(p + 46, p + 46 + 60)) + "\u2026", why: "name too long" });
+        p += 46 + nameLen + extraLen + commentLen;
+        continue;
+      }
+      // Flag bit 11 set: UTF-8 name. Clear: CP437 by the spec — but plain ASCII
+      // reads the same either way, and many tools (older macOS Archive Utility)
+      // write UTF-8 without the flag, so CP437 is used only when the bytes
+      // aren't valid UTF-8.
+      var nameBytes = bytes.subarray(p + 46, p + 46 + nameLen), name;
+      if ((flag & 0x0800) || !hasHighByte(nameBytes)) name = nameDec.decode(nameBytes);
+      else {
+        try { name = new TextDecoder("utf-8", { fatal: true }).decode(nameBytes); }
+        catch (x) { name = decodeCp437(nameBytes); }
+      }
       // Windows tools (PowerShell Compress-Archive) write "\" as the folder separator.
-      var name = nameDec.decode(bytes.subarray(p + 46, p + 46 + nameLen)).replace(/\\/g, "/");
+      name = name.replace(/\\/g, "/");
       p += 46 + nameLen + extraLen + commentLen;
 
       var base = name.split("/").pop();
@@ -171,28 +238,35 @@
       if (!TEXT_ENTRY.test(base)) { skipped.push({ name: name, why: "not a prompt file" }); continue; }
       if (seenLocal[localOff]) { skipped.push({ name: name, why: "duplicate entry" }); continue; }
       seenLocal[localOff] = true;
-      if (localOff + 30 > n || u32(dv, localOff) !== 0x04034b50) { skipped.push({ name: name, why: "damaged" }); continue; }
+      if (localOff + 30 > n || u32(dv, localOff) !== 0x04034b50) { bad(name, "damaged"); continue; }
       if (flag & 0x0001) { skipped.push({ name: name, why: "encrypted" }); continue; }
       var lNameLen = u16(dv, localOff + 26);
       var lExtraLen = u16(dv, localOff + 28);
       var dataStart = localOff + 30 + lNameLen + lExtraLen;
-      if (dataStart + compSize > n) { skipped.push({ name: name, why: "damaged" }); continue; }
-      if (rawSize > MAX_ENTRY || compSize > MAX_ENTRY) { skipped.push({ name: name, why: "too large" }); continue; }
+      if (dataStart + compSize > n) { bad(name, "damaged"); continue; }
+      var dataEnd = dataStart + compSize, overlaps = false;
+      for (var u = 0; u < used.length; u++) if (dataStart < used[u][1] && used[u][0] < dataEnd) { overlaps = true; break; }
+      if (overlaps) { bad(name, "damaged"); continue; }
+      if (rawSize > MAX_ENTRY || compSize > MAX_ENTRY) { bad(name, "too large"); continue; }
+      used.push([dataStart, dataEnd]);
       var comp = bytes.subarray(dataStart, dataStart + compSize);
       var raw;
-      if (method === 0) raw = comp;
+      if (method === 0) {
+        work.n += comp.length;   // the CRC check reads every stored byte
+        if (work.n > MAX_TOTAL) throw tooBig();
+        raw = comp;
+      }
       else if (method === 8) {
-        try { raw = await inflateRaw(comp, Math.min(MAX_ENTRY, MAX_TOTAL - total)); }
+        var room = MAX_TOTAL - work.n;
+        try { raw = await inflateRaw(comp, Math.min(MAX_ENTRY, room), work); }
         catch (err) {
           if (err && err.message && /decompress the zip/.test(err.message)) throw err;
-          if (err && err.tooLarge && MAX_TOTAL - total < MAX_ENTRY) throw new Error("This zip is too large to import (over " + (MAX_TOTAL / 1048576) + " MB once unpacked).");
-          skipped.push({ name: name, why: err && err.tooLarge ? "too large" : "damaged" }); continue;
+          if (err && err.tooLarge && room < MAX_ENTRY) throw tooBig();
+          bad(name, err && err.tooLarge ? "too large" : "damaged"); continue;
         }
       }
       else { skipped.push({ name: name, why: "unsupported compression" }); continue; }
-      if (crc32(raw) !== crcWant) { skipped.push({ name: name, why: "damaged" }); continue; }
-      total += raw.length;
-      if (total > MAX_TOTAL) throw new Error("This zip is too large to import (over " + (MAX_TOTAL / 1048576) + " MB once unpacked).");
+      if (crc32(raw) !== crcWant) { bad(name, "damaged"); continue; }
       var text = decodeText(raw);
       if (looksBinary(text)) { skipped.push({ name: name, why: "not a text file" }); continue; }
       out.push({ name: name, text: text });
@@ -205,6 +279,7 @@
         ? "This zip uses a compression method the plugin can't read. Re-zip it with standard (Deflate) compression."
         : all("encrypted") ? "This zip is password-protected/encrypted — unzip it first, then import the plain files."
         : all("too large") ? "The files in this zip are too large to import (over 20 MB each)."
+        : all("name too long") ? "The file names in this zip are too long to import (over " + MAX_NAME + " bytes)."
         : all("not a text file") ? "The files in this zip aren't text files — choose a PromptPort export or a zip of Markdown (.md) files."
         : "The zip looks damaged — its files couldn't be read. Re-export or re-zip it and try again.");
     }

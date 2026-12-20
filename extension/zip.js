@@ -44,7 +44,17 @@
   function u16(n) { return [n & 0xFF, (n >>> 8) & 0xFF]; }
   function u32(n) { return [n & 0xFF, (n >>> 8) & 0xFF, (n >>> 16) & 0xFF, (n >>> 24) & 0xFF]; }
 
+  // Classic (non-ZIP64) limits: 16-bit entry count, 32-bit sizes and offsets.
+  var MAX_ENTRIES = 0xFFFF;
+  var MAX_U32 = 0xFFFFFFFF;
+  function tooBig(what) { return new Error("Can't build the zip: " + what + " (ZIP64 isn't supported)."); }
+
+  // Bytes of the archive make() is building for toDataUrl() — set only while
+  // toDataUrl() asks for them, and cleared again straight after.
+  var wantBytes = false, lastBytes = null;
+
   function make(files) {
+    if (files.length > MAX_ENTRIES) throw tooBig("more than " + MAX_ENTRIES + " files");
     var chunks = [];        // array of Uint8Array/number[] to concat
     var central = [];
     var offset = 0;
@@ -59,6 +69,7 @@
       var dataBytes = strBytes(f.content == null ? "" : String(f.content));
       var crc = crc32(dataBytes);
       var localOffset = offset;
+      if (dataBytes.length > MAX_U32 || localOffset > MAX_U32) throw tooBig("over 4 GB");
 
       // Local file header
       var local = [].concat(
@@ -107,6 +118,8 @@
       cdSize += c.head.length + c.name.length;
     });
 
+    if (cdStart > MAX_U32 || cdSize > MAX_U32 || cdStart + cdSize > MAX_U32) throw tooBig("over 4 GB");
+
     // End of central directory
     var end = [].concat(
       u32(0x06054b50),
@@ -125,16 +138,24 @@
     var out = new Uint8Array(total);
     var pos = 0;
     chunks.forEach(function (c) { out.set(c, pos); pos += c.length; });
-    make.lastBytes = out;
+    if (wantBytes) lastBytes = out;
     return new Blob([out], { type: "application/zip" });
   }
 
   // Same archive as a data: URL. Used for downloads because Chrome ignores the
   // <a download="name"> attribute on blob: URLs minted inside a content script
   // (the file would save as "download"); a data: URL keeps the real filename.
+  // make() still returns a Blob for every other caller.
+  function bytesOf(build, files) {
+    wantBytes = true; lastBytes = null;
+    try { build(files); return lastBytes; }
+    finally { wantBytes = false; lastBytes = null; }
+  }
   function toDataUrl(files) {
-    window.PPZip.make(files); // (via the public name so test spies see it)
-    var bytes = make.lastBytes, bin = "", CH = 0x8000;
+    // Via the public name so test spies see it; the real make() if a spy
+    // didn't build anything.
+    var bytes = bytesOf(window.PPZip.make, files) || bytesOf(make, files);
+    var bin = "", CH = 0x8000;
     for (var i = 0; i < bytes.length; i += CH) {
       bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
     }

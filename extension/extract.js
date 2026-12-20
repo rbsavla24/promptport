@@ -88,6 +88,9 @@
     _td.escape = ppEscape(_td.escape || TurndownService.prototype.escape);
     // Strikethrough as GFM "~~x~~" (the plugin default "~x~" isn't read back).
     _td.addRule("ppStrike", { filter: ["del", "s", "strike"], replacement: function (c) { return c.trim() ? "~~" + c + "~~" : c; } });
+    // Underline has no markdown form: keep it as inline HTML (<u>x</u>), which
+    // the importer's markdown renderer passes through.
+    _td.keep(["u"]);
     // Every table becomes a GFM table. TipTap lets the user switch the header
     // row off (all <td>) or use a header COLUMN; the GFM plugin keeps those as
     // raw HTML (chips leak out as <span>s). A markdown table always has a header
@@ -182,6 +185,23 @@
         return (idx === 0 ? "| " : " ") + c + " |";
       }
     });
+    // A table with merged cells (colspan / rowspan > 1) can't be a GFM table —
+    // the columns would shift. It is exported as raw HTML instead. Added after
+    // the table rules above, so it takes precedence over them (Turndown checks
+    // the most recently added rule first).
+    function hasSpan(table) {
+      var cells = table.querySelectorAll ? table.querySelectorAll("td[colspan],th[colspan],td[rowspan],th[rowspan]") : [];
+      for (var i = 0; i < cells.length; i++) {
+        var cs = parseInt(cells[i].getAttribute("colspan") || "1", 10);
+        var rs = parseInt(cells[i].getAttribute("rowspan") || "1", 10);
+        if (cs > 1 || rs > 1 || rs === 0) return true;   // rowspan="0" spans to the end
+      }
+      return false;
+    }
+    _td.addRule("ppSpanTable", {
+      filter: function (node) { return node.nodeName === "TABLE" && hasSpan(node); },
+      replacement: function (content, node) { return "\n\n" + node.outerHTML + "\n\n"; }
+    });
     // Mention chips -> their variable token, e.g. "@{{callee_name}}".
     // The visible text of a chip is the friendly label ("Callee Name"), so the
     // token must come from data-id / data-label, NOT the rendered text.
@@ -273,8 +293,53 @@
       // A typed "~~" (or "~~~" fence) would come back as strikethrough / code:
       // escape every tilde of a run of two or more ("\~\~" reads back as "~~").
       out = out.replace(/~{2,}/g, function (r) { return r.replace(/~/g, "\\~"); });
-      return out.replace(INTRAWORD_US_RE, "$1_");
+      out = out.replace(INTRAWORD_US_RE, "$1_");
+      return unescapeBrackets(out);
     };
+  }
+  // A bracket pair split by formatting ("[END CALL — … **x** …]") sits in two
+  // text nodes, so unescapeBrackets (per node) left "\[" … "\]". This pass sees
+  // the whole line and applies the same rules; code fences and inline code are
+  // skipped (a "\[" there is the user's own text).
+  function unescapeSplitBrackets(md) {
+    var lines = String(md).split("\n"), fence = null;
+    for (var i = 0; i < lines.length; i++) {
+      var L = lines[i], fm = /^ {0,3}(`{3,}|~{3,})/.exec(L);
+      if (fence) { if (fm && fm[1].charAt(0) === fence.charAt(0) && fm[1].length >= fence.length) fence = null; continue; }
+      if (fm) { fence = fm[1]; continue; }
+      if (L.indexOf("\\[") === -1) continue;
+      // outside inline code only: split on `…` spans
+      lines[i] = L.split(/(`+[^`]*`+)/).map(function (part, k) {
+        if (k % 2) return part;
+        return part.replace(BRACKET_PAIR_RE, function (m, inner, at, all) {
+          var next = all.charAt(at + m.length);
+          if (next === "\\" && all.charAt(at + m.length + 1) === "[") next = "[";
+          if (next === "(" || next === "[") return m;
+          var before = all.slice(0, at);
+          if (next === ":" && /^\s*$/.test(before)) return m;
+          if (/^(?: |x|X)$/.test(inner) && /^\s*(?:[-*+]|\d+[.)])\s+$|^\s*$/.test(before)) return m;
+          return "[" + inner + "]";
+        });
+      }).join("");
+    }
+    return lines.join("\n");
+  }
+  // Turndown escapes every "[" and "]", so "[END_CALL]" exported as
+  // "\[END\_CALL\]". A bracketed run of text is only markdown when it is
+  // followed by "(" or "[" (a link), is "[x]:" at the start of a line (a link
+  // definition), or is "[ ]" / "[x]" at the very start (a task-list box) — those
+  // keep the escape; every other matched pair is written as typed.
+  var BRACKET_PAIR_RE = /\\\[((?:[^\\\n]|\\[^\[\]\n])*?)\\\]/g;
+  function unescapeBrackets(str) {
+    return str.replace(BRACKET_PAIR_RE, function (m, inner, at, all) {
+      var next = all.charAt(at + m.length);
+      if (next === "\\" && all.charAt(at + m.length + 1) === "[") next = "[";   // "[a][b]": "[b]" is still escaped here
+      if (next === "(" || next === "[") return m;
+      var lineStart = at === 0 || all.charAt(at - 1) === "\n";
+      if (next === ":" && lineStart) return m;
+      if (at === 0 && /^(?: |x|X)$/.test(inner)) return m;
+      return "[" + inner + "]";
+    });
   }
 
   // A mention chip normally renders its token as visible text, so Turndown's
@@ -454,6 +519,7 @@
                  // a blank line inside a list item comes out as "    " — make it truly blank
                  .replace(/^[ \t]+$/gm, "");
           md = unescapeTokenUnderscores(md);
+          md = unescapeSplitBrackets(md);
           return md.trim();
         } catch (e) { /* fall through */ }
       }
@@ -623,6 +689,43 @@
     return out;
   }
 
+  // The region a bucket's editor must sit in: after its own header, before the
+  // next bucket's header, and (for the last bucket, which has no next header)
+  // inside the container that holds all the bucket headers. So a bucket whose
+  // editor isn't rendered (collapsed) gets nothing, never the next bucket's
+  // editor or an unrelated box further down the page (a chat box, a variable
+  // name input).
+  function bucketRegions() {
+    var headers = SECTIONS.map(headerFor);
+    var found = headers.filter(Boolean), root = null;
+    if (found.length >= 2) {
+      root = found[0].parentElement;
+      while (root && !found.every(function (h) { return root.contains(h); })) root = root.parentElement;
+      if (root === document.body || root === document.documentElement) root = null;
+    }
+    var nexts = headers.map(function (h, s) {
+      if (!h) return null;
+      var next = null;
+      for (var k = 0; k < headers.length; k++) {
+        if (k === s || !headers[k]) continue;
+        if (h.compareDocumentPosition(headers[k]) & 4) {
+          if (!next || (headers[k].compareDocumentPosition(next) & 4)) next = headers[k];
+        }
+      }
+      return next;
+    });
+    return { headers: headers, nexts: nexts, root: root };
+  }
+  function inBucketRegion(R, s, ed) {
+    var h = R.headers[s];
+    if (!h) return true;                                   // no header: nothing to bound by
+    if (h.contains(ed)) return false;
+    if (!(h.compareDocumentPosition(ed) & 4)) return false; // must follow this header
+    var next = R.nexts[s];
+    if (next) return !!(ed.compareDocumentPosition(next) & 4); // and precede the next one
+    return !R.root || R.root.contains(ed);                 // last bucket: stay in the buckets' container
+  }
+
   // DOM strategy: for each section label, claim the CLOSEST editable that comes
   // after the label in document order and has not already been claimed by
   // another section. This prevents every section grabbing the first field.
@@ -635,7 +738,8 @@
       document.querySelectorAll("label, h1, h2, h3, h4, h5, h6, p, span, div, legend, strong, b, dt")
     );
 
-    SECTIONS.forEach(function (sec) {
+    var R = bucketRegions();
+    SECTIONS.forEach(function (sec, si) {
       if (out[sec.key]) return;
       var wantSet = sec.labels.map(norm);
 
@@ -664,6 +768,7 @@
         var ed = editables[j];
         if (claimed.indexOf(ed) !== -1) continue;
         if (labelEl.contains(ed)) continue;
+        if (!inBucketRegion(R, si, ed)) continue;   // never the next bucket's editor
         var rel = labelEl.compareDocumentPosition(ed);
         // DOCUMENT_POSITION_FOLLOWING = 4
         if (!(rel & 4)) continue;
@@ -894,21 +999,14 @@
   // mis-assignment). Sidebar is excluded (headerFor + allEditables both filter).
   function sectionEditors() {
     var editables = allEditables();
-    var headers = SECTIONS.map(headerFor);
+    var R = bucketRegions();
+    var headers = R.headers;
     var claimed = [];
 
     return SECTIONS.map(function (sec, s) {
       var h = headers[s];
       var el = null;
       if (h) {
-        // earliest header that follows this one → the region boundary
-        var next = null;
-        for (var k = 0; k < headers.length; k++) {
-          if (k === s || !headers[k]) continue;
-          if (h.compareDocumentPosition(headers[k]) & 4) {
-            if (!next || (headers[k].compareDocumentPosition(next) & 4)) next = headers[k];
-          }
-        }
         // explicit <label for="id">
         if (h.htmlFor) {
           var t = document.getElementById(h.htmlFor);
@@ -920,8 +1018,7 @@
             var ed = editables[j];
             if (claimed.indexOf(ed) !== -1) continue;
             if (h.contains(ed)) continue;
-            if (!(h.compareDocumentPosition(ed) & 4)) continue;          // must follow this header
-            if (next && !(ed.compareDocumentPosition(next) & 4)) continue; // must precede next header
+            if (!inBucketRegion(R, s, ed)) continue;   // after this header, before the next (or inside the buckets' container)
             if (j < bestPos) { bestPos = j; best = ed; }
           }
           el = best;

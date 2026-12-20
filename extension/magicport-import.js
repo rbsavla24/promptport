@@ -12,6 +12,9 @@
  * Order (Raj): variables -> tools -> prompt -> language/voice ->
  *              [LLM and STT -> call config: 2-field source only] ->
  *              custom analysis -> events.
+ *   New UI, empty main prompt: the dashboard can't save anything until the
+ *   prompt is written, so when the Variables save is HELD the prompt step runs
+ *   right after it, before Tools (whose rows bind those variables).
  *
  * Correctness:
  *   REQ-1  every variable created; count verified.
@@ -27,10 +30,12 @@
  * report, and the prompt writer (pasteHtmlIntoEditor + 5<->2 conversion), which
  * this module calls back into via the `ctx` hooks.
  *
- * STATUS: variables / custom-analysis-keys / events are fully implemented and
- * built on live-validated techniques. prompt / language-voice / tools are
- * scaffolded with the known approach and finalized during the live end-to-end
- * pass (marked TODO@LIVE).
+ * STATUS: every section is implemented for the old and the new 2-field UI.
+ * The prompt itself is written by content.js through ctx.importPrompt.
+ *
+ * Rollback: nothing here deletes. run() returns `created` (what THIS run added:
+ * variables, tools per phase, webhooks, analysis keys) and, when the run stops
+ * or fails part-way, a note listing them so they can be removed by hand.
  */
 (function () {
   "use strict";
@@ -46,7 +51,12 @@
     try { return document.visibilityState === "hidden"; } catch (e) { return false; }
   }
   var pausedMs = 0;   // total time spent paused; deadlines skip it
-  async function untilVisible() {
+  // Keys-only import (Import keys / the panel's Import of a keys file): keep
+  // going in a background tab. A key whose step fails while hidden waits for
+  // the tab to come back and is tried again (see dash2AnalysisV2).
+  var keepGoingHidden = false;
+  async function untilVisible(force) {
+    if (keepGoingHidden && !force) return;
     if (!tabHidden()) return;
     var p0 = Date.now();
     var hook = window.MagicPortImport && window.MagicPortImport.onPause;
@@ -197,8 +207,19 @@
   // buttons can ignore a bare .click(), and the button may stay disabled for a
   // moment after the type is chosen while the form re-validates. Each escalation
   // happens only if the previous attempt did not take, so a key is never added twice.
-  async function pressAdd(getBtn, done) {
+  // opts.once: no escalation -- ONE pointer/mouse press (pressSequence ends in a
+  // click), never a re-press, Enter or form submit; the caller's own retry loop
+  // decides whether to press again (after its duplicate check).
+  async function pressAdd(getBtn, done, opts) {
     var d = dom();
+    if (opts && opts.once) {
+      var b1 = getBtn();
+      for (var w1 = 0; w1 < 12 && b1 && (b1.disabled || b1.getAttribute("aria-disabled") === "true"); w1++) { await sleep(250); b1 = getBtn(); }
+      if (!b1) return done();
+      d.pressSequence(b1);
+      await d.waitFor(done, 2000, 150);
+      return done();
+    }
     for (var a = 0; a < 4; a++) {
       var b = getBtn();
       for (var w = 0; w < 12 && b && (b.disabled || b.getAttribute("aria-disabled") === "true"); w++) { await sleep(250); b = getBtn(); }
@@ -207,7 +228,8 @@
       else if (a === 1) d.pressSequence(b);
       else if (a === 2) { try { b.focus(); } catch (e) {} b.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true })); b.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", code: "Enter", bubbles: true })); }
       else { var f = b.closest("form"); if (f) { try { if (f.requestSubmit) f.requestSubmit(); else f.submit(); } catch (e) {} } }
-      await sleep(500);
+      // poll for the Add to land (was a fixed 500 ms per try)
+      await dom().waitFor(done, 500, 30);
       if (done()) return true;
     }
     return done();
@@ -236,6 +258,19 @@
 
   function fail(section, reason) { return { section: section, ok: false, reason: reason, failedItems: [] }; }
   function authStop(section) { return { section: section, ok: false, reason: "auth-redirect", stop: true, failedItems: [] }; }
+  // The page moved to another bot mid-step (content.js ctx.guard -> botMoved):
+  // its reason, or "". Checked right before every tool/webhook submit, so a
+  // drawer filled on one bot is never saved onto another.
+  function movedWhy(ctx) {
+    try { return (ctx && typeof ctx.guard === "function") ? String(ctx.guard() || "") : ""; } catch (e) { return ""; }
+  }
+
+  // Tools rollback (M8). run() resets both; dash2Tools fills them.
+  // toolsRunCreated: { phase: [names] } this run created (kept here too, so a
+  // tools step that stops or throws part-way still knows what it made).
+  // toolsSwitchOff: the latest dash2Tools' switch-off helper (never deletes).
+  var toolsRunCreated = null;
+  var toolsSwitchOff = null;
 
   // ---- new 2-field UI (2026-11-05): sections + one page-wide Save ------------
   // Detected per call (MagicPortDom.v2IsNewUi: the sidebar of section buttons).
@@ -413,6 +448,20 @@
     return "The dashboard didn't confirm the save \u2014 check " + label + " by hand";
   }
   function pushOnce(arr, v) { if (arr.indexOf(v) === -1) arr.push(v); }
+  // A language picker's "no language" choice / an empty secondary language.
+  var NO_LANG_RE = /^(none|no secondary( language)?|not set|no language|—|-)$/i;
+  // The source has no secondary language: the destination's is never cleared
+  // (the export may simply have missed it) -- it is left and noted.
+  function noSecondaryNote(cur) {
+    return "destination secondary language left as " + cur + " (source had none)";
+  }
+  // Maps keyed by user data (variable / key / tool names, URLs) have no
+  // prototype: a name like "constructor" or "__proto__" is an ordinary key.
+  function newMap() { return Object.create(null); }
+  function hasKey(m, k) { return Object.prototype.hasOwnProperty.call(m, k); }
+  // A URL as compared between the source and the dashboard's lists (tools and
+  // webhooks alike): whitespace-normalised, trailing slashes dropped, lower case.
+  function normUrl(u) { return dom().norm(u).replace(/\/+$/, "").toLowerCase(); }
   // Old UI: what the last saveAndConfirm() press got back ({ state, text }).
   var lastOldSave = null;
   // The failed item for a Save the dashboard refused (old UI), or "".
@@ -501,19 +550,28 @@
 
   // Fail-safe retry: try an item up to `max` times (default 3). After each
   // attempt, verifyFn() decides success. On an auth redirect we abort (no point
-  // retrying a logged-out page). Returns { ok, attempts, auth }.
+  // retrying a logged-out page). Returns { ok, attempts, auth, error }: error is
+  // the message of the last attempt that THREW (a script error on the page,
+  // say), so the caller can give it as the item's reason instead of a bare name.
   async function withRetry(attemptFn, verifyFn, max) {
     max = max || 3;
+    var error = "";
     for (var a = 1; a <= max; a++) {
-      if (dom().isAuthRedirect()) return { ok: false, attempts: a - 1, auth: true };
-      try { await attemptFn(a); } catch (e) {}
+      if (dom().isAuthRedirect()) return { ok: false, attempts: a - 1, auth: true, error: error };
+      try { await attemptFn(a); } catch (e) { error = String((e && e.message) || e || "error"); }
       await sleep(220);
       var ok = false;
-      try { ok = await verifyFn(); } catch (e) { ok = false; }
+      try { ok = await verifyFn(); } catch (e) { ok = false; error = String((e && e.message) || e || "error"); }
       if (ok) return { ok: true, attempts: a };
       await sleep(200); // brief backoff before the next attempt
     }
-    return { ok: false, attempts: max };
+    return { ok: false, attempts: max, error: error };
+  }
+  // A failed item's line: the name, plus the error an attempt threw, if any.
+  function withErr(name, r) { return r && r.error ? name + " (error: " + r.error + ")" : name; }
+  // Is `name` (bare, or with a reason after it) already among the failed lines?
+  function failedHas(list, name) {
+    return list.some(function (l) { l = String(l); return l === name || l.indexOf(name + " (") === 0 || l.indexOf(name + " \u2014") === 0; });
   }
 
   // ========================================================================
@@ -546,7 +604,7 @@
     var failedItems = [], warnings = [], alreadyPresent = 0, anyAdded = false;
     function present(name) { return readDash2VariableNames().indexOf(name) !== -1; }
     var before = readDash2VariableNames();
-    var handled = {};
+    var handled = newMap();
     for (var i = 0; i < vars.length; i++) {
       if (d.isAuthRedirect()) return authStop("variables");
       var v = vars[i];
@@ -588,8 +646,14 @@
         var tnow = typeTrigger();
         if (tnow && d.norm(tnow.value) !== wantType) return;   // let the retry handle it
         if (present(v.name)) return;            // last look right before the Add
-        var ab = addBtn(); if (!ab) return;
-        ab.click();
+        if (!addBtn()) return;
+        // pressAdd, not a bare .click(): React/Radix can ignore that. ONE press
+        // (opts.once): a re-press or a form submit could add the variable twice
+        // or submit the page's form; withRetry presses again only after its
+        // present() / submitted checks.
+        await pressAdd(addBtn, function () {
+          var x = nameInput(); return present(v.name) || !x || d.norm(x.value) !== d.norm(v.name);
+        }, { once: true });
         anyAdded = true;
         // The Add went through when the form let go of the name (input
         // cleared); a press that did not register may be retried.
@@ -606,7 +670,7 @@
         return !got || d.norm(got) === wantType;
       }, 3);
       if (r.auth) return authStop("variables");
-      if (!r.ok) failedItems.push(v.name);
+      if (!r.ok) failedItems.push(withErr(v.name, r));
       await sleep(120);
     }
     // Never press Save on the login bounce.
@@ -645,7 +709,7 @@
     // verify TYPES too (the chips carry them). Names alone were never enough:
     // a Date that silently landed as String passed every check before this.
     var typesByName = readDash2VariableTypes();
-    var seenType = {};
+    var seenType = newMap();
     vars.forEach(function (v) {
       if (seenType[v.name]) return; seenType[v.name] = true;
       var want = String(v.type || "").trim().toLowerCase() === "date" ? "Date" : "String";
@@ -653,6 +717,7 @@
       if (got && d.norm(got) !== want) {
         // one complete line per item (contract 4): replace a bare name entry
         var idx = failedItems.indexOf(v.name);
+        if (idx === -1) failedItems.forEach(function (l, li) { if (idx === -1 && String(l).indexOf(v.name + " (error: ") === 0) idx = li; });
         var line = v.name + " (type: want " + want + ", got " + got + ")";
         if (idx !== -1) failedItems[idx] = line; else failedItems.push(line);
       }
@@ -663,13 +728,16 @@
 
     var sourceNames = vars.map(function (v) { return d.norm(v.name); });
     var extras = actual.filter(function (n, ix) { return sourceNames.indexOf(d.norm(n)) === -1 && actual.indexOf(n) === ix; });
-    var created = rejected ? 0 : Object.keys(handled).filter(function (n) {
-      return before.indexOf(n) === -1 && actual.indexOf(n) !== -1 && failedItems.indexOf(n) === -1;
-    }).length;
+    // createdNames: what this run added (on the page now, not there before) --
+    // for the rollback list, whether or not its type came out right.
+    var createdNames = rejected ? [] : Object.keys(handled).filter(function (n) {
+      return before.indexOf(n) === -1 && actual.indexOf(n) !== -1;
+    });
+    var created = createdNames.filter(function (n) { return !failedHas(failedItems, n); }).length;
 
     return withWarnings({ section: "variables", ok: vr.ok && !failedItems.length,
       expected: vr.expectedCount, actual: vr.actualCount, missing: vr.missing,
-      created: created, alreadyPresent: alreadyPresent,
+      created: created, createdNames: createdNames, alreadyPresent: alreadyPresent,
       extras: extras, leftovers: extras.map(function (n) { return "Variable: " + n; }),
       notes: extras.length
         ? [extras.length + " variable(s) already on the destination were left in place (not in the source): " + extras.join(", ")]
@@ -691,7 +759,7 @@
   // as "" rather than guessed, so an unreadable chip never masquerades as a
   // correct one. Variables are String or Date only on Dash2.
   function readDash2VariableTypes() {
-    var out = {};
+    var out = newMap();
     [].slice.call(document.querySelectorAll("button[aria-label^='Remove ']")).forEach(function (b) {
       var name = (b.getAttribute("aria-label") || "").replace(/^Remove\s+/, "").trim();
       if (!name) return;
@@ -769,11 +837,11 @@
     function names() { return readV2Variables().map(function (x) { return x.name; }); }
     function rowOf(key) { return readV2Variables().filter(function (x) { return x.name === key; })[0] || null; }
     var before = names();
-    var keyOf = {}, wantByKey = {}, srcByKey = {};
+    var keyOf = newMap(), wantByKey = newMap(), srcByKey = newMap();
     for (var i = 0; i < vars.length; i++) {
       if (d.isAuthRedirect()) return authStop("variables");
       var v = vars[i];
-      if (keyOf.hasOwnProperty(v.name)) continue;            // same name twice in the source
+      if (hasKey(keyOf, v.name)) continue;                  // same name twice in the source
       var wantType = String(v.type || "").trim().toLowerCase() === "date" ? "Date" : "String";
       var f = v2VarForm();
       if (!f) { failedItems.push(v.name + " (the Variables form was not found)"); keyOf[v.name] = v2VarKeyLocal(v.name); continue; }
@@ -851,6 +919,7 @@
       return withWarnings({ section: "variables", ok: false, reason: head, saved: sv.state,
         expected: Object.keys(srcByKey).length, actual: before.length, missing: [], created: 0,
         alreadyPresent: alreadyPresent, renamed: renamed, extras: [], leftovers: [], notes: notes,
+        createdNames: [], pendingNames: added.slice(),   // pendingNames: saved later by another Save, maybe
         failedItems: [head].concat(lines, failedItems) }, warnings);
     }
     // Read back what the page shows after the Save (re-rendered from the server).
@@ -862,7 +931,7 @@
     // "couldn't confirm", never "not there".
     var blind = !rb.open || (!after.length && want.length > 0);
     var actual = after.map(function (x) { return x.name; });
-    var typeOf = {}; after.forEach(function (x) { typeOf[x.name] = x.type; });
+    var typeOf = newMap(); after.forEach(function (x) { typeOf[x.name] = x.type; });
     var missing = [];
     want.forEach(function (k) {
       var src = srcByKey[k], label = src + (k !== src ? " (stored as " + k + ")" : "");
@@ -881,10 +950,12 @@
     });
     var extras = actual.filter(function (n, ix) { return want.indexOf(n) === -1 && actual.indexOf(n) === ix; });
     var created = added.filter(function (k) { return actual.indexOf(k) !== -1 && typeOf[k] === wantByKey[k] && before.indexOf(k) === -1; }).length;
+    // added but not readable after the save (blind) still counts for the rollback list
+    var createdNamesV = added.filter(function (k) { return before.indexOf(k) === -1 && (actual.indexOf(k) !== -1 || blind); });
     if (extras.length) notes.push(extras.length + " variable(s) already on the destination were left in place (not in the source): " + extras.join(", "));
     return withWarnings({ section: "variables", ok: !failedItems.length, saved: sv.state,
       expected: want.length, actual: actual.length, missing: missing,
-      created: created, alreadyPresent: alreadyPresent, renamed: renamed,
+      created: created, createdNames: createdNamesV, alreadyPresent: alreadyPresent, renamed: renamed,
       extras: extras, leftovers: extras.map(function (n) { return "Variable: " + n; }),
       notes: notes, failedItems: failedItems }, warnings);
   }
@@ -893,7 +964,12 @@
   async function dash2Analysis(analysis, ctx) {
     var d = dom();
     if (d.isAuthRedirect()) return authStop("analysis");
-    if (isV2()) return dash2AnalysisV2(analysis, ctx);
+    if (isV2()) {
+      var bg = !!(analysis && analysis.addOnly && !analysis.prompt && !analysis.model);
+      if (!bg) return dash2AnalysisV2(analysis, ctx);
+      keepGoingHidden = true;
+      try { return await dash2AnalysisV2(analysis, ctx); } finally { keepGoingHidden = false; }
+    }
     if (!(await gotoTab(DASH2_TABS.analysis)))
       return tabFail("analysis", DASH2_TABS.analysis);
     if (d.isAuthRedirect()) return authStop("analysis");
@@ -1022,7 +1098,7 @@
     // Keys on the destination before this run (read from the key list only).
     var keysBefore = readDash2AnalysisKeyTypes(keys.map(function (x) { return x.name; }));
     var listBefore = listDash2AnalysisKeyNames();
-    var doneKey = {};
+    var doneKey = newMap();
     for (var i = 0; i < keys.length; i++) {
       if (d.isAuthRedirect()) return authStop("analysis");
       var k = keys[i];
@@ -1065,7 +1141,7 @@
         return keyAlreadyFlagged();
       }, 3);
       if (r.auth) return authStop("analysis");
-      if (!r.ok) failedKeys.push(k.name); else createdNames.push(k.name);
+      if (!r.ok) failedKeys.push(withErr(k.name, r)); else createdNames.push(k.name);
       await sleep(120);
     }
     // Save (section save sits with "Test Analysis"); never on the login bounce
@@ -1102,10 +1178,10 @@
     // Required / Optional, read back for new AND existing keys. An existing
     // key is reported, never changed.
     var reqByName = readDash2AnalysisKeyRequired(keyNames);
-    var seenReq = {};
+    var seenReq = newMap();
     keys.forEach(function (x) {
       if (seenReq[x.name]) return; seenReq[x.name] = true;
-      if (failedAll.indexOf(x.name) !== -1) return;
+      if (failedHas(failedAll, x.name)) return;
       var got = reqByName[x.name];
       if (got === undefined || got === null) return;          // not readable: nothing to compare
       var want = x.required !== false;
@@ -1135,7 +1211,7 @@
     var srcNames = keys.map(function (x) { return x.name; });
     var leftovers = listBefore.filter(function (n) { return srcNames.indexOf(n) === -1; }).map(function (n) { return "Analysis key: " + n; });
     return withWarnings({ section: "analysis", ok: kr.ok && !failedAll.length, wrong: kr.wrong, count: keys.length,
-      created: createdNames.length, alreadyPresent: alreadyPresent, leftovers: leftovers, notes: aNotes, failedItems: failedAll }, warnings);
+      created: createdNames.length, createdNames: createdNames.slice(), alreadyPresent: alreadyPresent, leftovers: leftovers, notes: aNotes, failedItems: failedAll }, warnings);
   }
 
   // name -> type from the rendered "name [Type] Required" rows. innerText is the
@@ -1171,7 +1247,7 @@
     var ex = analysisExcluded();
     var txt = textOutside(main, ex);
     var TY = "(String\\[\\]|String|Number|Boolean)";
-    var out = {};
+    var out = newMap();
     // Generic pass (live-verified 2026-10-31): lower-case snake_case names.
     var re = /([a-z][a-z0-9_]{1,60})\s*\[(String\[\]|String|Number|Boolean)\]/g, m;
     while ((m = re.exec(txt))) { if (!out[m[1]]) out[m[1]] = m[2]; }
@@ -1221,7 +1297,7 @@
     var ex = analysisExcluded();
     var txt = textOutside(main, ex);
     var TY = "[\\[(]?(?:String\\[\\]|String|Number|Boolean)[\\])]?";
-    var out = {};
+    var out = newMap();
     (names || []).forEach(function (n) {
       var esc = String(n).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       var m = txt.match(new RegExp("(?:^|[^A-Za-z0-9_.\\-])" + esc + "\\s*" + TY + "\\s*(Required|Optional)"));
@@ -1249,7 +1325,7 @@
   function v2AnalysisRoot() { return document.querySelector('section[aria-label="Post-call analysis editor"]'); }
   function v2Text(el) { return el ? String(el.textContent || "").replace(/\s+/g, "") : ""; }
   function readV2AnalysisKeys() {
-    var out = {}, d = dom();
+    var out = newMap(), d = dom();
     var ul = (v2AnalysisRoot() || document).querySelector('ul[aria-label="Analysis keys"]');
     if (!ul) return out;
     [].slice.call(ul.children).forEach(function (li) {
@@ -1453,7 +1529,7 @@
     // 3. Keys
     var keys = analysis.keys || [];
     var before = readV2AnalysisKeys();
-    var srcBy = {}, wantBy = {}, added = [], toggled = [], alreadyPresent = 0;
+    var srcBy = newMap(), wantBy = newMap(), added = [], toggled = [], alreadyPresent = 0;
     for (var i = 0; i < keys.length; i++) {
       if (d.isAuthRedirect()) return authStop("analysis");
       var k = keys[i];
@@ -1461,7 +1537,14 @@
       var f = v2KeyForm();
       if (!f) { failed.push(k.name + " (the key form was not found)"); continue; }
       d.setReactInput(f.input, k.name);
-      await sleep(150);
+      // The app rewrites the name as you type (lower case). A name that is
+      // already in its final form needs no wait; any other waits until the
+      // app has rewritten it, at most the old 150 ms.
+      var plainName = /^[a-z0-9_]+$/.test(String(k.name));
+      await d.waitFor(function () { var x = v2KeyForm(); return x && x.input.value && (plainName || x.input.value !== k.name); }, 150, 20);
+      // a slow page that hasn't lower-cased it yet: give it a little longer, so a
+      // name is never added once as typed ("Key_1") and again lower-cased
+      if (!plainName) { var fx = v2KeyForm(); if (fx && /[A-Z]/.test(fx.input.value)) await d.waitFor(function () { var x = v2KeyForm(); return x && !/[A-Z]/.test(x.input.value); }, 600, 25); }
       var f0 = v2KeyForm();
       var key = (f0 && f0.input.value) || String(k.name).toLowerCase();   // the app lower-cases as you type
       if (srcBy[key]) {
@@ -1479,7 +1562,9 @@
         // the type can't (that would need a remove + re-add) -- reported below.
         alreadyPresent++;
         if (f0) d.setReactInput(f0.input, "");
-        if (cur.required !== null && cur.required !== wantReq && cur.toggle) {
+        // analysis.addOnly (the keys-only Import, v5.1.0): a key already on the
+        // bot is never changed — not even its Required switch.
+        if (!analysis.addOnly && cur.required !== null && cur.required !== wantReq && cur.toggle) {
           d.clickEl(cur.toggle);
           await d.waitFor(function () { var c = readV2AnalysisKeys()[key]; return !!c && c.required === wantReq; }, 2000, 150);
           var c2 = readV2AnalysisKeys()[key];
@@ -1488,11 +1573,14 @@
         }
         continue;
       }
-      var why = "";
+      var why = "", fresh = false;   // fresh: this key gets its tries again once the tab is back
       for (var a = 0; a < 3; a++) {
         if (d.isAuthRedirect()) return authStop("analysis");
+        // a try failed while the tab was in the background: wait until it is in
+        // front, then try this key again (the page may not open menus hidden)
+        if (a > 0 && keepGoingHidden && tabHidden()) { await untilVisible(true); if (!fresh) { fresh = true; a = 0; } }
         var fa = v2KeyForm(); if (!fa) { why = "the key form was not found"; break; }
-        if (fa.input.value !== key) { d.setReactInput(fa.input, k.name); await sleep(150); }
+        if (fa.input.value !== key) { d.setReactInput(fa.input, k.name); await d.waitFor(function () { var x = v2KeyForm(); return x && x.input.value === key; }, 150, 20); }
         // Type and Required keep the previous Add's values: set BOTH every time.
         var tr = await d.v2PickCombo(function () { var x = v2KeyForm(); return x && x.type; }, wantType);
         if (!tr.ok) { why = "Type " + wantType + " could not be chosen (" + (tr.why || "") + (tr.offered && tr.offered.length ? "; offered: " + tr.offered.join(", ") : "") + ")"; continue; }
@@ -1504,7 +1592,7 @@
         await pressAdd(function () { var x = v2KeyForm(); return x && x.add; }, function () {
           var x = v2KeyForm(); return !!readV2AnalysisKeys()[key] || !!(x && x.flagged) || !!(x && !x.input.value);
         });
-        await d.waitFor(function () { return !!readV2AnalysisKeys()[key]; }, 2000, 150);
+        await d.waitFor(function () { return !!readV2AnalysisKeys()[key]; }, 2000, 40);
         var row = readV2AnalysisKeys()[key];
         if (row && row.type === wantType) {
           if (row.required !== null && row.required !== wantReq && row.toggle) {
@@ -1524,7 +1612,7 @@
         why = "Add did not take";
       }
       if (why) failed.push(k.name + (key !== k.name ? " (as " + key + ")" : "") + " — " + why);
-      await sleep(120);
+      await sleep(0);   // let the page breathe between keys (was 120 ms)
     }
 
     if (d.isAuthRedirect()) return authStop("analysis");
@@ -1544,7 +1632,7 @@
       if (promptWant !== null) lines.push("System Prompt (analysis) (written on the page, but NOT saved)");
       if (wantModel && !modelFailed.length) lines.push("Analysis LLM " + [wantModel.provider, wantModel.model].filter(hasVal).join(" / ") + " (chosen on the page, but NOT saved)");
       return withWarnings({ section: "analysis", ok: false, reason: head, saved: sv.state, wrong: [], count: keys.length,
-        created: 0, alreadyPresent: alreadyPresent, requiredChanged: [], renamed: renamed, leftovers: [], notes: notes,
+        created: 0, createdNames: [], pendingNames: added.slice(), alreadyPresent: alreadyPresent, requiredChanged: [], renamed: renamed, leftovers: [], notes: notes,
         failedItems: [head].concat(lines, failed, modelFailed) }, warnings);
     }
 
@@ -1552,7 +1640,7 @@
     var want = Object.keys(srcBy);
     var rbA = await v2ReadBack(LABEL, function () { return !!v2AnalysisRoot(); }, readV2AnalysisKeys,
       function (m) { return want.filter(function (x) { return !m[x]; }); }, 10000);
-    var after = rbA.got || {};
+    var after = rbA.got || newMap();
     var blindA = !rbA.open || (!Object.keys(after).length && want.length > 0);
     var wrong = [];
     want.forEach(function (x) {
@@ -1583,8 +1671,9 @@
     var reqChanged = toggled.filter(function (x) { return after[x] && after[x].required === wantBy[x].required; });
     if (reqChanged.length) notes.push("Required/Optional changed on key(s) already on the destination: " + reqChanged.join(", ") + ".");
     var leftovers = Object.keys(after).filter(function (x) { return want.indexOf(x) === -1; }).map(function (x) { return "Analysis key: " + x; });
+    var createdNamesA = added.filter(function (x) { return !before[x] && (after[x] || blindA); });
     return withWarnings({ section: "analysis", ok: !failed.length, saved: sv.state, wrong: wrong, count: keys.length,
-      created: created, alreadyPresent: alreadyPresent, requiredChanged: reqChanged, renamed: renamed,
+      created: created, createdNames: createdNamesA, alreadyPresent: alreadyPresent, requiredChanged: reqChanged, renamed: renamed,
       leftovers: leftovers, notes: notes, failedItems: failed }, warnings);
   }
 
@@ -1592,14 +1681,14 @@
   // exact: true for a 2-field source -- each webhook gets EXACTLY its own events
   // (not "always all 3"). An existing row with a different set is reported,
   // never edited or deleted.
-  async function dash2Events(events, exact) {
+  async function dash2Events(events, exact, ctx) {
     var d = dom();
     if (d.isAuthRedirect()) return authStop("events");
     events = events || [];
     // A source with no webhooks is a no-op: don't navigate (and don't fail on a
     // tab we never needed), and don't report other people's rows as "created".
     if (!events.length) {
-      return { section: "events", ok: true, created: 0, expected: 0, alreadyPresent: 0, failedItems: [] };
+      return { section: "events", ok: true, created: 0, createdNames: [], expected: 0, alreadyPresent: 0, failedItems: [] };
     }
     // New 2-field UI (sidebar "Webhooks", ?section=event-subscription): rows are
     // ul[aria-label="Subscriptions"] > li with the URL in span[title^=http]; the
@@ -1624,7 +1713,7 @@
       }
       if (!hooksLoaded())
         return { section: "events", ok: false, reason: "the webhook list didn't load — nothing was created, to avoid a duplicate",
-          created: 0, alreadyPresent: 0, expected: events.length, leftovers: [],
+          created: 0, createdNames: [], alreadyPresent: 0, expected: events.length, leftovers: [],
           failedItems: events.map(function (e) { return e.url + " (not created — the webhook list didn't load; check Webhooks by hand)"; }) };
     } else if (!(await gotoTab(DASH2_TABS.events)))
       return tabFail("events", DASH2_TABS.events);
@@ -1654,6 +1743,16 @@
       if (v2HookDialog() && c) { d.pressSequence(c); await d.waitFor(function () { return !v2HookDialog(); }, 1500, 150); }
       return !v2HookDialog();
     }
+    // The Create dialog's name box, when this dashboard has one (the dialog
+    // verified live 2026-11-05 has only the URL and the three events).
+    function v2NameBox(dlg) {
+      var l = [].slice.call(dlg.querySelectorAll("label[for]")).filter(function (x) { return /^(webhook |subscription )?name$/i.test(d.norm(x.textContent)); })[0];
+      var el = l ? document.getElementById(l.getAttribute("for")) : null;
+      if (!el) el = [].slice.call(dlg.querySelectorAll("input[type='text'],input:not([type])")).filter(function (x) {
+        return d.visible(x) && /name/i.test((x.getAttribute("aria-label") || "") + " " + (x.getAttribute("name") || "") + " " + (x.placeholder || ""));
+      })[0] || null;
+      return el && el.tagName === "INPUT" && d.visible(el) ? el : null;
+    }
     function v2EventBox(dlg, label) {
       var l = [].slice.call(dlg.querySelectorAll("label[for]")).filter(function (x) { return d.norm(x.textContent) === label; })[0];
       return l ? document.getElementById(l.getAttribute("for")) : null;
@@ -1669,14 +1768,16 @@
     function urlOf(btn) {
       return d.norm(btn.getAttribute("aria-label")).replace(/^Delete subscription\s*/i, "");
     }
+    // Rows are matched by normUrl (trailing slash, case), like tools: the list
+    // may show "https://Hooks.x/a/" for a source "https://hooks.x/a".
     function subUrls() { return NEW ? v2Rows().map(function (r) { return r.url; }) : subButtons().map(urlOf); }
     function countFor(url) {
-      var want = d.norm(url);
-      return subUrls().filter(function (u) { return u === want; }).length;
+      var want = normUrl(url);
+      return subUrls().filter(function (u) { return normUrl(u) === want; }).length;
     }
     function rowFor(url) {
-      var want = d.norm(url);
-      var btn = subButtons().filter(function (b) { return urlOf(b) === want; })[0];
+      var want = normUrl(url);
+      var btn = subButtons().filter(function (b) { return normUrl(urlOf(b)) === want; })[0];
       if (!btn) return null;
       var row = btn;
       for (var k = 0; k < 6 && row; k++) {
@@ -1688,7 +1789,7 @@
     // Which events a subscription row actually lists.
     function eventsFor(url) {
       if (NEW) {
-        var r2 = v2Rows().filter(function (x) { return x.url === d.norm(url); })[0];
+        var r2 = v2Rows().filter(function (x) { return normUrl(x.url) === normUrl(url); })[0];
         return r2 ? DASH2_EVENT_ORDER.filter(function (e) { return r2.events.indexOf(e) !== -1; }) : [];
       }
       var row = rowFor(url); if (!row) return [];
@@ -1697,11 +1798,24 @@
     }
 
     var failedHooks = [], createdCount = 0, alreadyPresent = 0, pendingHooks = [], notes = [];
+    var createdUrls = [], namesDropped = [];
     var SUB_NOT_LISTED = "submitted, not listed — check by hand (not re-sent, to avoid a duplicate)";
     var urlsBefore = subUrls();
     // rows per URL before the run: a duplicate the destination already had is
     // reported as such, never as one this run made
-    function countBefore(url) { var w0 = d.norm(url); return urlsBefore.filter(function (u) { return u === w0; }).length; }
+    function countBefore(url) { var w0 = normUrl(url); return urlsBefore.filter(function (u) { return normUrl(u) === w0; }).length; }
+    // Does the row for `url` carry exactly / at least `want`? Built per webhook
+    // (a function declared in the loop shared the loop's LAST w/want, so a
+    // pending hook's late check compared against another webhook).
+    function eventsMatchFor(url, want) {
+      return function () {
+        var got = eventsFor(url);
+        // non-exact (5-field source): the row must carry every wanted event
+        // (a superset is fine) -- comparing COUNTS let a different event pass.
+        return exact ? (got.length === want.length && want.every(function (e) { return got.indexOf(e) !== -1; }))
+                     : want.every(function (e) { return got.indexOf(e) !== -1; });
+      };
+    }
     for (var i = 0; i < events.length; i++) {
       if (d.isAuthRedirect()) return authStop("events");
       var w = events[i];
@@ -1712,13 +1826,9 @@
         if (unknown.length) { failedHooks.push(w.url + " (unknown event(s): " + unknown.join(", ") + " — not created)"); continue; }
         if (!want.length) { failedHooks.push(w.url + " (no events in the source — not created)"); continue; }
       }
-      function eventsMatch() {
-        var got = eventsFor(w.url);
-        // non-exact (5-field source): the row must carry every wanted event
-        // (a superset is fine) -- comparing COUNTS let a different event pass.
-        return exact ? (got.length === want.length && want.every(function (e) { return got.indexOf(e) !== -1; }))
-                     : want.every(function (e) { return got.indexOf(e) !== -1; });
-      }
+      var eventsMatch = eventsMatchFor(w.url, want);
+      var wName = d.norm(w.name || "");
+      var nameTook = false;   // new UI: the name box took this webhook's name
 
       // Idempotent: if this URL is already subscribed with the right events,
       // leave it alone. Previously every retry created another copy.
@@ -1731,13 +1841,14 @@
 
       var submitted = false;   // a Create was already sent for THIS url in this run
       var refusedWhy = "";     // new UI: the dashboard refused THIS url (not retried)
+      var hookMoved = "";      // the page moved to another bot before Create: stop, never save
       var r = await withRetry(async function () {
         // A sent Create whose row hasn't rendered yet must be WAITED for, never
         // re-sent: re-sending made the first webhook twice in the live run of
         // 2026-11-03 (rows 9 s apart).
         // Once a Create was sent it is NEVER sent again, whatever the list shows.
         if (submitted) { await d.waitFor(function () { return countFor(w.url) >= 1; }, 10000, 250); return; }
-        if (refusedWhy) return;
+        if (refusedWhy || hookMoved) return;
         // Never create a second row for a URL that now exists — this is what
         // turned 1 webhook into 3 identical ones in the live run. Re-read once
         // after a short settle: on a retry the row may have been created by the
@@ -1759,6 +1870,14 @@
           d.setReactInput(uIn, w.url);
           await sleep(150);
           if (d.norm(uIn.value) !== d.norm(w.url)) { d.setReactInput(uIn, w.url); await sleep(200); }
+          // the webhook's name, when the dialog has a box for it
+          nameTook = false;
+          var nIn = wName ? v2NameBox(hd) : null;
+          if (nIn && nIn !== uIn) {
+            d.setReactInput(nIn, wName);
+            await sleep(120);
+            nameTook = d.norm(nIn.value) === wName;
+          }
           for (var ei = 0; ei < DASH2_EVENT_ORDER.length; ei++) {
             var evLabel = DASH2_EVENT_ORDER[ei], wantOn = want.indexOf(evLabel) !== -1;
             for (var ea = 0; ea < 3; ea++) {
@@ -1777,6 +1896,8 @@
           var createBtn = [].slice.call(hd.querySelectorAll("button[type='submit']")).filter(function (b) { return d.norm(b.textContent) === "Create"; })[0]
             || [].slice.call(hd.querySelectorAll("button")).filter(function (b) { return d.norm(b.textContent) === "Create"; })[0];
           if (!createBtn) { await v2CancelHookDialog(); return; }
+          // L9: the dialog was filled over several seconds -- same bot still?
+          if ((hookMoved = movedWhy(ctx))) return;
           var toastsBefore = v2SonnerToasts(), seenToasts = [], okToast = false, closed = false, firstOther = 0;
           d.clickEl(createBtn);
           submitted = true;
@@ -1831,6 +1952,8 @@
           await sleep(300);
           return;
         }
+        // L9: the dialog was filled over several seconds -- same bot still?
+        if ((hookMoved = movedWhy(ctx))) return;
         var subSnap = d.toastSnapshot();
         submitted = !!d.clickButtonByText("Create");
         var subRes = submitted ? await d.waitToastResult(/subscription created|created|saved/i, 3500, subSnap) : { state: "none", text: "" };
@@ -1856,18 +1979,27 @@
       }, function () {
         // Verify BOTH that the row exists and that it carries every event.
         // countFor must be exactly 1: more than one means we duplicated.
+        if (hookMoved) return true;   // ends the retries; reported as a stop below
         return countFor(w.url) === 1 && eventsMatch();
       }, 3);
 
       if (r.auth) return authStop("events");
+      if (hookMoved) {
+        failedHooks.push(w.url + " (not created — " + hookMoved + ")");
+        return { section: "events", ok: false, stop: true, reason: hookMoved, created: createdCount, createdNames: createdUrls,
+          alreadyPresent: alreadyPresent, expected: events.length, leftovers: [], notes: notes, failedItems: failedHooks };
+      }
       if (r.ok) createdCount++;
+      // on the page and not there before: this run made it (rollback list)
+      if (countFor(w.url) > countBefore(w.url)) pushOnce(createdUrls, w.url);
+      if (wName && !nameTook && countFor(w.url) > countBefore(w.url)) namesDropped.push(wName + " (" + w.url + ")");
       if (!r.ok && submitted && !countFor(w.url)) {
         // sent, but the list has not shown it: decided after a longer settle below
-        pendingHooks.push({ w: w, match: eventsMatch, want: want });
+        pendingHooks.push({ w: w, match: eventsMatch, want: want, name: wName, nameTook: nameTook });
       } else if (!r.ok) {
         var nRows = countFor(w.url), got = eventsFor(w.url);
         if (!nRows && refusedWhy) failedHooks.push(w.url + " (the dashboard refused it: " + refusedWhy + ")");
-        else if (!nRows) failedHooks.push(w.url + " (not created)");
+        else if (!nRows) failedHooks.push(w.url + " (not created" + (r.error ? " — error: " + r.error : "") + ")");
         else if (nRows === 1) failedHooks.push(w.url + " (events: " + (got.join(", ") || "none") + " — expected " + want.join(", ") + ")");
         // more than one row is reported once by the duplicate check below
       }
@@ -1879,6 +2011,10 @@
       await d.waitFor(function () { return pendingHooks.every(function (p) { return countFor(p.w.url) > 0; }); }, 15000, 500);
       pendingHooks.forEach(function (p) {
         var n = countFor(p.w.url);
+        if (n > countBefore(p.w.url)) {
+          pushOnce(createdUrls, p.w.url);
+          if (p.name && !p.nameTook) namesDropped.push(p.name + " (" + p.w.url + ")");
+        }
         if (n === 1 && p.match()) createdCount++;
         else if (!n) failedHooks.push(p.w.url + " (" + SUB_NOT_LISTED + ")");
         else if (n === 1) failedHooks.push(p.w.url + " (events: " + (eventsFor(p.w.url).join(", ") || "none") + " — expected " + p.want.join(", ") + ")");
@@ -1888,15 +2024,20 @@
     // late second row must still be caught before the result is reported.
     await sleep(3000);
     var problems = failedHooks.slice();
-    var seenUrl = {};
+    var seenUrl = newMap();
     events.forEach(function (e) {
-      if (seenUrl[e.url]) return; seenUrl[e.url] = true;
+      var ek = normUrl(e.url);
+      if (seenUrl[ek]) return; seenUrl[ek] = true;
       var n = countFor(e.url), n0 = countBefore(e.url);
       if (n > 1 && n > n0) problems.push("duplicate subscription x" + n + ": " + e.url);
       else if (n > 1) notes.push("Webhook " + e.url + " was already on the destination " + n + " times before the import — left as is (check by hand).");
     });
-    var srcUrls = events.map(function (e) { return d.norm(e.url); });
-    var leftovers = urlsBefore.filter(function (u, ix) { return srcUrls.indexOf(u) === -1 && urlsBefore.indexOf(u) === ix; }).map(function (u) { return "Webhook: " + u; });
+    var srcUrls = events.map(function (e) { return normUrl(e.url); });
+    var leftovers = urlsBefore.filter(function (u, ix) { return srcUrls.indexOf(normUrl(u)) === -1 && urlsBefore.indexOf(u) === ix; }).map(function (u) { return "Webhook: " + u; });
+    // Webhook names: set where the Create dialog has a name box; otherwise the
+    // dashboard names nothing and the source names are listed so they aren't lost.
+    if (namesDropped.length)
+      notes.push("Webhook names can't be set on this dashboard (its Create dialog has only the URL and the events) — not carried over: " + namesDropped.join(", ") + ".");
     return {
       section: "events",
       ok: problems.length === 0,
@@ -1904,6 +2045,7 @@
       // what THIS run created — not every row on the page, which previously
       // counted subscriptions that were already on the destination.
       created: createdCount,
+      createdNames: createdUrls,
       alreadyPresent: alreadyPresent,
       expected: events.length,
       onPage: subUrls().length,
@@ -1942,7 +2084,7 @@
       var edsBefore = promptEditorTexts();
       if ((await saveAndConfirm(DASH2_TABS.prompt, warnings)) === "auth") return authStop("prompt");
       var pRejected = saveRejected(DASH2_TABS.prompt);
-      if (pRejected) { r.failedItems.unshift(pRejected); r.ok = false; if (!r.reason) r.reason = pRejected; return withWarnings(r, warnings); }
+      if (pRejected) { r.failedItems.unshift(pRejected); r.ok = false; r.saved = "failed"; if (!r.reason) r.reason = pRejected; return withWarnings(r, warnings); }
       if (edsBefore.length && r.ok !== false) {
         var edsAfter = [];
         for (var pt = 0; pt < 20; pt++) {
@@ -1963,9 +2105,10 @@
         var after = interruptibleBox();
         if (after && after.checked !== intr.want) { r.failedItems.push("First Message → Interruptible " + (intr.want ? "on" : "off") + " (reads " + (after.checked ? "on" : "off") + " after save)"); r.ok = false; }
       }
+      if (!r.saved) r.saved = "saved";   // the Save went through (warnings, if any, are listed)
       return withWarnings(r, warnings);
     }
-    return { section: "prompt", ok: false, reason: "prompt writer hook not provided (TODO@LIVE)", failedItems: [] };
+    return { section: "prompt", ok: false, reason: "the prompt writer isn't available — reload the page and run the migration again", failedItems: [] };
   }
   // Old UI: the text (whitespace removed) of each visible prompt editor, in order.
   function promptEditorTexts() {
@@ -2200,16 +2343,29 @@
       return !avoid.some(function (x) { return sameLang(x, curLang(label)); });
     }
     var curP = curLang("Primary Language"), curS = curLang("Secondary Language");
-    if (wantP && wantS && sameLang(wantP, curS) && sameLang(wantS, curP)) {
-      await parkOnThird("Primary Language", [wantP, wantS, curP, curS]);
-      await setLang("Secondary Language", wantS);
+    var notes = [];
+    // The source has a primary but NO secondary: the destination's secondary is
+    // never cleared (the export may have missed it) -- it is left and noted.
+    // Only when it equals the new primary must it move (the two can't match):
+    // it takes the destination's old primary, i.e. a straight swap, so neither
+    // of the bot's languages is lost.
+    var effS = wantS;
+    if (wantP && !wantS && curS && !NO_LANG_RE.test(curS)) {
+      if (sameLang(wantP, curS) && curP && !NO_LANG_RE.test(curP) && !sameLang(curP, wantP)) {
+        effS = curP;
+        notes.push("destination secondary language changed from " + curS + " to " + curP + " — it matched the new primary (source had none)");
+      } else notes.push(noSecondaryNote(curS));
+    }
+    if (wantP && effS && sameLang(wantP, curS) && sameLang(effS, curP)) {
+      await parkOnThird("Primary Language", [wantP, effS, curP, curS]);
+      await setLang("Secondary Language", effS);
       await setLang("Primary Language", wantP);
     } else if (wantP && sameLang(wantP, curS)) {
-      await setLang("Secondary Language", wantS);
+      await setLang("Secondary Language", effS);
       await setLang("Primary Language", wantP);
     } else {
       await setLang("Primary Language", wantP);
-      await setLang("Secondary Language", wantS);
+      await setLang("Secondary Language", effS);
     }
     // Both read back, and neither field may be left showing an error.
     function langErr(label) {
@@ -2223,7 +2379,7 @@
       return false;
     }
     function checkLangs(when) {
-      [["Primary Language", wantP], ["Secondary Language", wantS]].forEach(function (pr) {
+      [["Primary Language", wantP], ["Secondary Language", effS]].forEach(function (pr) {
         if (!pr[1]) return;
         var got = curLang(pr[0]);
         var tag = pr[0] + " → " + pr[1];
@@ -2236,7 +2392,6 @@
 
     // 2-field source only: the voice card and the speed. The voice list depends
     // on the languages, so this runs after them. Absent -> skipped.
-    var notes = [];
     if (lv.voice && lv.voice.name) {
       if (d.menuIsOpen()) await d.dismissMenu();
       await sleep(400);
@@ -2283,7 +2438,7 @@
       });
     });
     if (!PHASES.some(function (p) { return (tools[p] || []).length; }))
-      return { section: "tools", ok: !unknownPhase.length, created: 0, alreadyPresent: 0, failedItems: unknownPhase };
+      return { section: "tools", ok: !unknownPhase.length, created: 0, createdNames: {}, alreadyPresent: 0, failedItems: unknownPhase };
     // New 2-field UI (sidebar "Tools", section[aria-label="Tools editor"]); see
     // newui/tools-webhooks.md (verified live 2026-11-05). Old layout: unchanged path.
     var NEW = !!(d.v2IsNewUi && d.v2IsNewUi());
@@ -2294,6 +2449,23 @@
       return tabFail("tools", DASH2_TABS.tools);
     if (d.isAuthRedirect()) return authStop("tools");
     var failed = unknownPhase.slice(), created = 0, alreadyPresent = 0, warnings = [], leftovers = [];
+    // What this run created, per phase (rollback list) -- clean or disabled alike.
+    var createdByPhase = {};
+    // Tools created but switched OFF because some of their rows didn't go in.
+    var disabledNames = [];
+    // L9: the page moved to another bot mid-step (ctx.guard): the reason. Set
+    // right before a submit / switch, it stops the step without saving.
+    var toolsMoved = "";
+    function toolsMovedNow() { if (!toolsMoved) toolsMoved = movedWhy(ctx); return toolsMoved; }
+    function uniqLine(v, i, a) { return a.indexOf(v) === i; }
+    function toolsMovedOut(name) {
+      failed.push("Stopped" + (name ? " before saving tool '" + name + "'" : "") + " — " + toolsMoved);
+      return withWarnings({ section: "tools", ok: false, stop: true, reason: toolsMoved, created: created, createdNames: createdByPhase,
+        disabled: disabledNames, alreadyPresent: alreadyPresent, failedItems: failed.concat(pendingVariableItems).filter(uniqLine),
+        leftovers: leftovers, notes: toolNotes.filter(uniqLine) }, warnings);
+    }
+    // M8: run() calls the latest one to switch this run's tools off on a failed run.
+    toolsSwitchOff = switchOffCreated;
 
     // True when the SELECTED phase cannot take API tools. Verified live
     // 2026-10-31 on Dash2 QA: Pre Call and Post Call both render "Coming
@@ -2541,11 +2713,7 @@
     // again -- NEVER Escape (it discards the whole tool form, verified live).
     async function v2PickVariable(combo, item) {
       var name = item.variable || item.value;
-      var wanted = [];
-      var src = item.source || "custom_args";
-      if (src === "custom_args") wanted.push("custom_args." + name);
-      else { wanted.push(src + "." + name); wanted.push("custom_args." + name); }
-      if (item.value && wanted.indexOf(item.value) === -1) wanted.push(item.value);
+      var wanted = varWanted(item);
       var lbId = combo.getAttribute("aria-controls") || (combo.id + "-listbox");
       var lbOf = function () { return document.getElementById(lbId) || document.getElementById(combo.id + "-listbox"); };
       var opts = function () { var lb = lbOf(); return lb ? [].slice.call(lb.querySelectorAll("[role='option']")) : []; };
@@ -2576,6 +2744,35 @@
     }
     var JSON_ONLY_IN = "Body";
     var pendingVariableItems = [];
+    // "Set by hand" lines for rows whose source is not custom_args: that source
+    // has no binding on this dashboard by design (varWanted), so the row is a
+    // note on its tool -- never a broken row that disables it.
+    var pendingVariableNotes = [];
+    function noteByHand(sectionLabel, item) {
+      if ((item.source || "custom_args") === "custom_args") pendingVariableItems.push(varByHand(sectionLabel, item));
+      else pendingVariableNotes.push(varByHand(sectionLabel, item));
+    }
+    // The picker texts a variable row may bind to. Only a custom_args source
+    // binds to a custom variable ("custom_args.<name>"). call_data /
+    // platform_analysis / client_analysis / tool_output (and any other prefix)
+    // are 5-field platform sources: only their own literal text can match --
+    // never a custom variable that happens to share the field's name (that
+    // silently sent a different value).
+    function varWanted(item) {
+      var name = item.variable || item.value, src = item.source || "custom_args", out = [];
+      out.push(src === "other" ? String(item.value || name) : src + "." + name);
+      if (item.value && out.indexOf(item.value) === -1) out.push(item.value);
+      return out;
+    }
+    // The "set by hand" line for a variable row the picker couldn't bind.
+    function varByHand(sectionLabel, item) {
+      var src = item.source || "custom_args";
+      var ref = src === "other" ? String(item.value || item.variable || "") : src + "." + (item.variable || item.value);
+      return sectionLabel + ": " + item.key + " → " + ref + (src === "custom_args"
+        ? " (set this variable by hand — not in the picker)"
+        : " (" + (src === "other" ? "an unknown variable source" : src + " is a 5-field platform source") +
+          " with no custom-variable equivalent here — set this row by hand)");
+    }
 
     // A visible leaf element (or role=option/menuitem) whose text equals `text`.
     // Only inside the open popup (MagicPortDom.findOption), or -- for a menu
@@ -2622,11 +2819,7 @@
       // Dash2 lists custom variables as "custom_args.<name>". call_data /
       // platform_analysis / client_analysis / tool_output are Dash5-only sources
       // with no custom-variable equivalent — try the literal, else give up (flag).
-      var wanted = [];
-      var src = item.source || "custom_args";
-      if (src === "custom_args") wanted.push("custom_args." + name);
-      else { wanted.push(src + "." + name); wanted.push("custom_args." + name); }
-      if (item.value && wanted.indexOf(item.value) === -1) wanted.push(item.value);
+      var wanted = varWanted(item);
       function comboOf() {
         return [].slice.call(panel.querySelectorAll("*"))
           .filter(function (e) { return d.visible(e) && /search variable/i.test(e.textContent || "") && d.norm(e.textContent).length < 40; }).pop() || null;
@@ -2658,17 +2851,35 @@
               !inOtherRow(e) && !(cmb && cmb.contains(e));
           })[0] || null;
       }
-      // Read back: the row now shows the variable, or at least no longer shows
-      // the empty "Search variable..." placeholder.
+      // Read back: the row shows the wanted variable (its picker text or the
+      // value box) -- compared case-insensitively, with "." / "_" / spaces
+      // folded and with or without the source prefix -- OR the "Search
+      // variable..." placeholder is gone AND the picker / value box now shows
+      // some real option text (a picker that merely lost its label shows none).
+      function vnorm(s) { return " " + String(s == null ? "" : s).toLowerCase().replace(/[._\s]+/g, " ").trim() + " "; }
+      var wantedN = [];
+      wanted.forEach(function (w) {
+        var full = vnorm(w), bare = vnorm(String(w).replace(/^[A-Za-z]+(?:_[A-Za-z]+)*\./, ""));
+        if (full.trim() && wantedN.indexOf(full) === -1) wantedN.push(full);
+        if (bare.trim() && wantedN.indexOf(bare) === -1) wantedN.push(bare);
+      });
+      var PLACEHOLDER = /search variable|pick a variable|select a variable/i;
+      var lastCombo = null;
       function rowTook() {
-        var t = d.norm(panel.textContent);
-        var vals = [].slice.call(panel.querySelectorAll("input")).slice(1).map(function (i) { return d.norm(i.value); });
-        if (wanted.some(function (w) { return t.indexOf(w) !== -1 || vals.indexOf(w) !== -1; })) return true;
-        return !comboOf();
+        var t = vnorm(panel.textContent);
+        var vals = [].slice.call(panel.querySelectorAll("input")).slice(1).map(function (i) { return vnorm(i.value); });
+        if (wantedN.some(function (w) { return t.indexOf(w) !== -1 || vals.indexOf(w) !== -1; })) return true;
+        if (comboOf()) return false;
+        var shown = [];
+        if (lastCombo && panel.contains(lastCombo)) shown.push(d.norm(lastCombo.textContent));
+        [].slice.call(panel.querySelectorAll("[role='combobox']")).forEach(function (c) { shown.push(d.norm(c.textContent || c.value || "")); });
+        [].slice.call(panel.querySelectorAll("input")).slice(1).forEach(function (i) { shown.push(d.norm(i.value)); });
+        return shown.some(function (x) { return !!x && !PLACEHOLDER.test(x); });
       }
       var inputsBefore = [];
       for (var attempt = 0; attempt < 3; attempt++) {
         var combo = comboOf();
+        if (combo) lastCombo = combo;
         if (!combo) return attempt > 0 && rowTook();
         if (attempt > 0) { if (d.menuIsOpen()) await d.dismissMenu(); await sleep(400); }
         inputsBefore = [].slice.call(document.querySelectorAll("input"));
@@ -2820,7 +3031,7 @@
               return !!vCombo;
             }, 2000, 150);
             if (!vCombo || !(await v2PickVariable(vCombo, item)))
-              pendingVariableItems.push(sectionLabel + ": " + item.key + " → " + (item.source || "custom_args") + "." + (item.variable || item.value) + " (set this variable by hand — not in the picker)");
+              noteByHand(sectionLabel, item);
             await sleep(150);
             continue;
           }
@@ -2833,9 +3044,7 @@
             if (rowEl && /search variable/i.test(rowEl.textContent || "")) break;
           }
           var okVar = await selectSearchVariable(rowEl || panel, item, panel);
-          if (!okVar) {
-            pendingVariableItems.push(sectionLabel + ": " + item.key + " → " + (item.source || "custom_args") + "." + (item.variable || item.value) + " (set this variable by hand — not in the picker)");
-          }
+          if (!okVar) noteByHand(sectionLabel, item);
         } else {
           // static / jq row: the two inputs this row just added, in DOM order.
           var sKey = rowInputs[0];
@@ -3126,20 +3335,104 @@
       };
       return find(phasePanel()) || find(document);
     }
-    async function applyListEnabled(name, want) {
-      if (want.enabled !== false) return;
+    // Returns true when the tool ends up off (or nothing was asked). quiet: the
+    // caller reports a failure itself.
+    async function applyListEnabled(name, want, quiet) {
+      if (want.enabled !== false) return true;
       var getSw = function () { return listSwitch(name); };
       if (!getSw()) {
         await d.waitFor(function () { return !!getSw(); }, 3000, 250);
-        if (!getSw()) { toolNotes.push("Tool '" + name + "': was disabled on the source, but its 'Enable API " + name + "' switch was not found — it is created enabled; turn it off by hand."); return; }
+        if (!getSw()) { if (!quiet) toolNotes.push("Tool '" + name + "': was disabled on the source, but its 'Enable API " + name + "' switch was not found — it is created enabled; turn it off by hand."); return false; }
       }
+      if (toolsMovedNow()) return false;   // L9: never flip a switch on another bot
       var okE = await setSwitch(getSw, false);
       if (okE) await d.waitFor(function () { return switchOn(getSw()) === false; }, 2000, 250);
-      if (switchOn(getSw()) !== false)
-        failed.push("Tool '" + name + "': enabled → off (the 'Enable API " + name + "' switch did not take; turn it off by hand)");
+      if (switchOn(getSw()) !== false) {
+        if (!quiet) failed.push("Tool '" + name + "': enabled → off (the 'Enable API " + name + "' switch did not take; turn it off by hand)");
+        return false;
+      }
+      return true;
+    }
+    // A tool the dashboard now lists. Rows that didn't go in (a failed row, a
+    // variable the picker couldn't bind) would make it call the endpoint with a
+    // wrong request, so such a tool is switched OFF right away and reported as
+    // a failure -- never counted as created cleanly. The list switch is the
+    // only off control (the drawer has none), and the tool already exists once
+    // it is listed, so "off + report" is the safe outcome; when even the
+    // switch fails, that is said in the same line.
+    async function finishCreated(phase, name, src, rowIssues, varNotes) {
+      (createdByPhase[phase] = createdByPhase[phase] || []).push(name);
+      if (toolsRunCreated) pushOnce(toolsRunCreated[phase] = toolsRunCreated[phase] || [], name);
+      // rows left to set by hand because their source isn't custom_args: a note only
+      (varNotes || []).forEach(function (x) { toolNotes.push(PHASE_TAB[phase] + ": " + name + " — " + x); });
+      if (!rowIssues || !rowIssues.length) {
+        created++;
+        await applyListEnabled(name || "(unnamed)", toolSettingsWanted(src));
+        return;
+      }
+      disabledNames.push(name);
+      var off = await applyListEnabled(name, { enabled: false }, true);
+      var n = rowIssues.length;
+      failed.push(PHASE_TAB[phase] + ": " + name + (off
+        ? " (created DISABLED — " + n + " row(s) need fixing: "
+        : " (created, but could NOT be switched off — turn it off by hand; " + n + " row(s) need fixing: ") +
+        rowIssues.join("; ") + ")");
+    }
+    // M8 rollback: switch OFF the tools a failed run created (byPhase: { phase:
+    // [names] }), through the same list switch as finishCreated. Never deletes.
+    // Returns { off: [...], notOff: [...] } as "Phase: name" lines.
+    async function switchOffCreated(byPhase) {
+      var res = { off: [], notOff: [] }, todo = [];
+      PHASES.forEach(function (ph) { (byPhase[ph] || []).forEach(function (n) { if (n) todo.push({ ph: ph, n: n }); }); });
+      function lbl(x) { return (PHASE_TAB[x.ph] || x.ph) + ": " + x.n; }
+      function rest(from, why) { todo.slice(from).forEach(function (x) { res.notOff.push(lbl(x) + " (" + why + ")"); }); }
+      if (!todo.length) return res;
+      if (d.isAuthRedirect()) { rest(0, "signed out"); return res; }
+      if (toolsMovedNow()) { rest(0, toolsMoved); return res; }
+      var there = NEW ? await d.v2GotoSection(d.V2_SECTIONS.tools, function () { return !!toolsSec(); }, 8000)
+                      : await gotoTab(DASH2_TABS.tools);
+      if (!there) { rest(0, "the Tools tab could not be opened"); return res; }
+      if (apiDrawerOpen() && !(await closeDrawerSafely("discard"))) { rest(0, "a tool form could not be closed"); return res; }
+      // Old UI: only a Save scoped to the Tools tab may commit the switches. The
+      // global Save could also commit a half-written prompt: then flip nothing.
+      if (!NEW && !d.findSectionSave(null, true)) { rest(0, "old dashboard: switching off would also save other unsaved changes; turn them off by hand"); return res; }
+      var phaseOk = {}, switched = [];
+      for (var k = 0; k < todo.length; k++) {
+        var x = todo[k];
+        if (d.isAuthRedirect()) { rest(k, "signed out"); return res; }
+        if (toolsMovedNow()) { rest(k, toolsMoved); return res; }
+        if (!(x.ph in phaseOk)) {
+          curPhase = x.ph;
+          phaseOk[x.ph] = !!(await selectPhase(x.ph));
+          if (phaseOk[x.ph]) { await sleep(400); if (NEW) await v2ListLoaded(); }
+        }
+        if (!phaseOk[x.ph]) { res.notOff.push(lbl(x) + " (its phase tab could not be selected)"); continue; }
+        if (switchOn(listSwitch(x.n)) === false) { res.off.push(lbl(x) + " (already off)"); continue; }
+        var nm = x.n;
+        var rr = await withRetry(function () { return applyListEnabled(nm, { enabled: false }, true); },
+          function () { return !!toolsMoved || switchOn(listSwitch(nm)) === false; }, 2);
+        if (switchOn(listSwitch(nm)) === false) { res.off.push(lbl(x)); switched.push(lbl(x)); }
+        else res.notOff.push(lbl(x) + " (" + (rr.auth ? "signed out" : toolsMoved ? toolsMoved
+          : listSwitch(nm) ? "its switch did not take" : "its switch was not found") + ")");
+      }
+      // Old UI: commit with the Tools tab's own Save only (never the global one).
+      if (!NEW && switched.length && !d.isAuthRedirect() && !toolsMovedNow()) {
+        var ws = [];
+        var sv = d.findSectionSave(null, true) ? await saveAndConfirm(DASH2_TABS.tools, ws, { changed: true }) : false;
+        if (sv !== true) {
+          res.off = res.off.filter(function (l) { return switched.indexOf(l) === -1; });
+          switched.forEach(function (l) { res.notOff.push(l + " (switched off on the page, but the Save after it was not confirmed)"); });
+        }
+      }
+      return res;
     }
 
     var lastToolError = "";
+    // Per tool (reset in the loop below): the rows of the LAST filled form that
+    // didn't go in (addRowKV's failed / pendingVariableItems lines). They are
+    // taken out of the section lists and reported with the tool.
+    var toolRowIssues = [];
+    var toolVarNotes = [];     // per tool: its non-custom_args "set by hand" notes
     // Per tool (reset in the loop below): an "Add to Assistance" was pressed for
     // THIS tool and the dashboard showed no sign of refusing it. Such a tool is
     // never submitted again: its row is WAITED for instead (same rule as the
@@ -3151,6 +3444,7 @@
     var toolRefused = false;   // new UI, per tool: the server refused it (not re-sent)
     var toolAlready = false;   // new UI, per tool: its snake_cased name was already listed
     var toolEverSent = false;  // new UI, per tool: this run pressed "Add to Assistance" for it
+    var toolToastOk = false;   // new UI, per tool: the dashboard confirmed it ("API added"); the list is read once per phase
     var SUBMITTED_MSG = "submitted, but it did not appear in the tools list — check the Tools tab by hand (not re-submitted, to avoid a duplicate)";
     // Error-looking text in the drawer; compared before/after the submit so a
     // static label (e.g. "Required") is never read as a refusal.
@@ -3164,6 +3458,7 @@
       return out;
     }
     async function addTool(parts, tool) {
+      if (toolsMoved) return;           // the page moved to another bot: never submit
       if (NEW && toolRefused) return;   // the server refused this exact tool: retrying sends the same refusal
       lastToolError = "";
       if (drawerStuck) return;   // never open a drawer over a stuck one
@@ -3254,6 +3549,7 @@
       lastToolError = "";
       // All four parameter sections use the same row model; Body additionally
       // offers "JSON Row" (LIVE 2026-11-03).
+      var rowF0 = failed.length, rowP0 = pendingVariableItems.length, rowN0 = pendingVariableNotes.length;
       await addRowKV("Headers", parts.headers);
       await addRowKV("Query", parts.query);
       await addRowKV("Path", parts.path);
@@ -3267,6 +3563,9 @@
         }
       }
       await addRowKV("Body", parts.body);
+      // This attempt's row problems belong to this tool (a retry refills them).
+      toolRowIssues = failed.splice(rowF0).concat(pendingVariableItems.splice(rowP0));
+      toolVarNotes = pendingVariableNotes.splice(rowN0);
       await applyToolSettings(parts.name || "(unnamed)", toolSettingsWanted(tool));
       // Last look right before the create: a lagging row from an earlier
       // attempt (or another writer) may have appeared while the form was filled.
@@ -3286,6 +3585,8 @@
           if (!(await closeDrawerSafely("discard"))) lastToolError = stuckWhy;
           return;
         }
+        // L9: the drawer was filled over several seconds -- same bot still?
+        if (toolsMovedNow()) { lastToolError = toolsMoved; return; }
         var tBefore = v2SonnerToasts(), seen = [], okT = false, closedN = false, otherAt = 0;
         d.clickEl(subBtn);
         toolSubmitted = true; toolEverSent = true;
@@ -3315,11 +3616,20 @@
           // the refreshed list; never re-submit (toolSubmitted stays true).
           if (!(await closeDrawerSafely("discard"))) { lastToolError = stuckWhy; return; }
         }
+        if (okT) {
+          // Confirmed by the dashboard: no per-tool list reload (it re-enters two
+          // sections). It is listed and checked with the phase's other tools.
+          if (apiDrawerOpen() && !(await closeDrawerSafely("success"))) { lastToolError = stuckWhy; return; }
+          toolToastOk = true; lastToolError = "";
+          return;
+        }
         if (!(await v2RefreshList())) { drawerStuck = true; lastToolError = stuckWhy; return; }
         await d.waitFor(function () { return toolExists(parts.name); }, 4000, 250);
         lastToolError = toolExists(parts.name) ? "" : SUBMITTED_MSG;
         return;
       }
+      // L9: the drawer was filled over several seconds -- same bot still?
+      if (toolsMovedNow()) { lastToolError = toolsMoved; return; }
       var errBefore = drawerErrorTexts();
       toolSubmitted = !!d.clickButtonByText("Add to Assistance");
       // WAIT for the tool row to appear before the attempt ends. The tools list
@@ -3398,9 +3708,8 @@
       }
       return { text: spacedText(row), leaves: leaves };
     }
-    function normUrl(u) { return d.norm(u).replace(/\/+$/, "").toLowerCase(); }
     // Compare an already-listed tool with the source: URL / method when the
-    // list shows them. Returns { same: true|false|null, why }.
+    // list shows them (URLs via the module-level normUrl, shared with webhooks). Returns { same: true|false|null, why }.
     function compareExisting(parts) {
       var rt = toolRowText(parts.name), t = rt.text;
       var URL_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/ig;
@@ -3499,6 +3808,7 @@
       listedBefore.forEach(function (n) { if (srcNames.indexOf(n) === -1) leftovers.push("Tool (" + PHASE_TAB[phase] + "): " + n); });
       var phaseCreated = [], pendingTools = [], handledNames = [];
       for (var ti = 0; ti < list.length; ti++) {
+        if (toolsMovedNow()) return toolsMovedOut("");
         if (drawerStuck) {
           // A stuck tool form: opening another drawer on top of it could mix
           // two tools' rows. Skip everything left and say why.
@@ -3526,6 +3836,8 @@
           }
           // A GET/DELETE tool with a body is refused by the server
           // ("config.body is not allowed for GET/DELETE"): create it without one.
+          // Reported on its own line; the tool itself is still created enabled
+          // (the dropped body is not a broken row).
           if (/^(GET|DELETE)$/.test(d.norm(parts.method || "POST").toUpperCase()) && (parts.body || []).length) {
             parts.body.forEach(function (it) {
               failed.push(PHASE_TAB[phase] + ": " + parts.name + " — Body: " + it.key + " (a " + d.norm(parts.method).toUpperCase() + " tool can't carry a body on this dashboard — not written)");
@@ -3560,9 +3872,10 @@
           continue;
         }
         toolSubmitted = false;   // per tool
-        toolRefused = false; toolAlready = false; toolEverSent = false;
-        var r = await withRetry(function () { return addTool(parts, toolSrc); }, function () { return drawerStuck || toolAlready || toolRefused || toolExists(parts.name); }, 3);
+        toolRefused = false; toolAlready = false; toolEverSent = false; toolToastOk = false; toolRowIssues = []; toolVarNotes = [];
+        var r = await withRetry(function () { return addTool(parts, toolSrc); }, function () { return !!toolsMoved || drawerStuck || toolAlready || toolRefused || toolToastOk || toolExists(parts.name); }, 3);
         if (r.auth) return authStop("tools");
+        if (toolsMoved) return toolsMovedOut(toolSubmitted ? "" : parts.name);
         if (NEW && r.ok && !toolEverSent && !drawerStuck && !toolRefused && toolExists(parts.name)) {
           // Listed without this run sending it (the list showed it late): an
           // existing tool — compare it, never count it as created.
@@ -3576,17 +3889,29 @@
           continue;
         }
         if (toolAlready) { alreadyPresent++; toolNotes.push("Tool '" + parts.name + "' was already on the destination and was left as is — check it matches the source by hand."); await sleep(200); continue; }
-        if (toolRefused) { failed.push(PHASE_TAB[phase] + ": " + parts.name + " (" + lastToolError + ")"); await sleep(200); continue; }
+        // a tool that was never created: its row problems are reported as before
+        var rowLines = toolRowIssues.concat(toolVarNotes).map(function (x) { return PHASE_TAB[phase] + ": " + parts.name + " — " + x; });
+        if (toolRefused) { failed.push(PHASE_TAB[phase] + ": " + parts.name + " (" + lastToolError + ")"); failed.push.apply(failed, rowLines); await sleep(200); continue; }
+        if (NEW && toolToastOk && !drawerStuck && !toolExists(parts.name)) {
+          // confirmed by the dashboard, not listed yet: read with the phase's list below (never re-sent).
+          // Recorded now, so a run that stops before that read still switches it off (M8).
+          if (toolsRunCreated) pushOnce(toolsRunCreated[phase] = toolsRunCreated[phase] || [], parts.name);
+          pendingTools.push({ name: parts.name, src: toolSrc, rows: toolRowIssues.slice(), varNotes: toolVarNotes.slice(), toast: true });
+          continue;
+        }
         if (r.ok && (!drawerStuck || toolExists(parts.name))) {
-          created++; phaseCreated.push(parts.name);
-          await applyListEnabled(parts.name || "(unnamed)", toolSettingsWanted(toolSrc));
+          phaseCreated.push(parts.name);
+          await finishCreated(phase, parts.name, toolSrc, toolRowIssues, toolVarNotes);
         }
         else if (toolSubmitted && !drawerStuck && lastToolError === SUBMITTED_MSG) {
           // sent, not listed yet: decided after a longer settle below (never re-sent)
-          pendingTools.push({ name: parts.name, src: toolSrc });
+          pendingTools.push({ name: parts.name, src: toolSrc, rows: toolRowIssues.slice(), varNotes: toolVarNotes.slice() });
         }
-        else failed.push(PHASE_TAB[phase] + ": " + (parts.name || "(unnamed)") +
-                         (drawerStuck ? " (" + stuckWhy + ")" : lastToolError ? " (" + lastToolError + ")" : ""));
+        else {
+          failed.push(PHASE_TAB[phase] + ": " + (parts.name || "(unnamed)") +
+                      (drawerStuck ? " (" + stuckWhy + ")" : lastToolError ? " (" + lastToolError + ")" : r.error ? " (error: " + r.error + ")" : ""));
+          failed.push.apply(failed, rowLines);
+        }
         await sleep(200);
       }
       if (pendingTools.length) {
@@ -3599,11 +3924,19 @@
         for (var pt = 0; pt < pendingTools.length; pt++) {
           var pTool = pendingTools[pt];
           if (toolExists(pTool.name)) {
-            created++; phaseCreated.push(pTool.name);
-            await applyListEnabled(pTool.name, toolSettingsWanted(pTool.src));
+            phaseCreated.push(pTool.name);
+            await finishCreated(phase, pTool.name, pTool.src, pTool.rows, pTool.varNotes);
+          } else if (pTool.toast) {
+            // The dashboard itself confirmed it ("API added"): it exists, the list
+            // was just slow to show it (e.g. a background tab). Created — say so.
+            (createdByPhase[phase] = createdByPhase[phase] || []).push(pTool.name);
+            created++;
+            toolNotes.push("Tool '" + pTool.name + "' was confirmed by the dashboard (\"API added\") but the tools list was slow to show it — check the Tools tab once.");
+            if ((pTool.rows || []).length) failed.push.apply(failed, pTool.rows.map(function (x) { return PHASE_TAB[phase] + ": " + pTool.name + " — " + x; }));
           } else failed.push(PHASE_TAB[phase] + ": " + pTool.name + " (" + SUBMITTED_MSG + ")");
         }
       }
+      if (toolsMoved) return toolsMovedOut("");
       // A tool on the page more than once is a FAILURE, never "done" (live
       // 2026-11-03: two identical pp_probe_json rows were reported as done).
       // Re-read after a longer settle so a late second row is still caught.
@@ -3613,20 +3946,23 @@
         phaseCreated.forEach(function (nm, i) {
           if (phaseCreated.indexOf(nm) !== i) return;
           var n = toolCount(nm);
-          if (n > 1) { failed.push("duplicate tool x" + n + ": " + nm); created--; }
+          if (n > 1) { failed.push("duplicate tool x" + n + ": " + nm); if (disabledNames.indexOf(nm) === -1) created--; }
         });
       }
     }
     if (d.isAuthRedirect()) return authStop("tools");
     // Tools commit per add; a Save is pressed only where the tab shows one.
     // (New UI: Tools save instantly per action -- there is no Save to press.)
+    if (!NEW && toolsMovedNow()) return toolsMovedOut("");   // L9: never press Save on another bot
     if (!NEW && (await saveAndConfirm(DASH2_TABS.tools, warnings, { globalFallback: true, noSaveOk: true })) === "auth") return authStop("tools");
     if (!NEW && saveRejected(DASH2_TABS.tools)) failed.unshift(saveRejected(DASH2_TABS.tools));
-    // Variables are now bound via the Search-variable picker; only items the picker
-    // didn't offer remain in pendingVariableItems (each already carries its reason).
+    // Variables are bound via the Search-variable picker; a row the picker
+    // couldn't bind is reported with its tool (finishCreated). Anything left in
+    // pendingVariableItems is listed as is (each line carries its reason).
     // Dedupe: a retried tool add can re-push the same row-level note.
     var allItems = failed.concat(pendingVariableItems).filter(function (v, i, a) { return a.indexOf(v) === i; });
-    var out = { section: "tools", ok: allItems.length === 0, created: created, alreadyPresent: alreadyPresent, failedItems: allItems,
+    var out = { section: "tools", ok: allItems.length === 0, created: created, createdNames: createdByPhase, disabled: disabledNames,
+                alreadyPresent: alreadyPresent, failedItems: allItems,
                 leftovers: leftovers,
                 notes: toolNotes.filter(function (v, i, a) { return a.indexOf(v) === i; }) };
     if (drawerStuck) { out.drawerStuck = true; out.reason = stuckWhy; }
@@ -4378,6 +4714,12 @@
     if (d.isAuthRedirect()) return authStop("languageVoice");
     await setLang("Secondary language", wantS);
     if (d.isAuthRedirect()) return authStop("languageVoice");
+    // No secondary on the source: never clear this bot's (the export may have
+    // missed it) -- leave it as it is and say so.
+    if (wantP && !wantS && (await waitLangReady("Secondary language", 8000))) {
+      var curS2 = curLang("Secondary language");
+      if (curS2 && !NO_LANG_RE.test(plain(curS2))) notes.push(noSecondaryNote(curS2));
+    }
     function checkLangs(when) {
       [["Primary language", wantP], ["Secondary language", wantS]].forEach(function (pr) {
         if (!pr[1]) return;
@@ -4439,8 +4781,27 @@
       var out = model ? byProv.filter(function (c) { return lc(parts(c).model) === model; }) : byProv;
       return { cards: out, how: "name", byName: byName, byProv: byProv };
     }
+    // Does the page already show this exact voice as the bot's current one? The
+    // bot header reads "<name> · <provider> <model> · <languages>".
+    function voiceAlreadySet(vv) {
+      // Only the bot header line "<name> · <provider> <model> · <lang> → <lang>"
+      // counts (it is the one line with both " · " and "→"), compared segment by
+      // segment and exactly: a similar voice elsewhere on the page never matches.
+      // (A language change keeps the voice on this dashboard — seen live on 3 bots —
+      // so the header still tells the truth after one.)
+      var want = lc(vv.name || ""), pm = lc([vv.provider || "", vv.model || ""].filter(Boolean).join(" "));
+      if (!want) return false;
+      var scope = document.querySelector("main") || document.body;
+      var heads = String(scope.innerText || "").split("\n").filter(function (line) {
+        return line.indexOf(" · ") !== -1 && line.indexOf("→") !== -1;
+      });
+      if (heads.length !== 1) return false;   // none, or ambiguous: don't guess
+      var seg = heads[0].split(" · ").map(function (x) { return lc(x); });
+      if (seg.length < 3 || seg[0] !== want) return false;
+      return !pm || seg[1] === pm;
+    }
     var v = lv.voice && (lv.voice.name || lv.voice.id) ? lv.voice : null;
-    var pickedId = null, voiceLabel = "";
+    var pickedId = null, voiceLabel = "", voiceKept = false;
     if (v) {
       voiceLabel = "Voice → " + (v.name || v.id) + (v.provider ? " · " + v.provider : "") + (v.model ? " · " + v.model : "");
       if (changedLang) await sleep(800);
@@ -4449,6 +4810,11 @@
       var m = match(v);
       if (!m.cards.length && !cards().length && !emptyState()) {
         failed.push(voiceLabel + " (the voice list didn't load — not chosen; pick it by hand)");
+      } else if (!m.cards.length && voiceAlreadySet(v)) {
+        // The bot already uses exactly this voice (its header names it): nothing to
+        // change. The list may not offer the current voice as a card.
+        voiceKept = true;
+        notes.push(voiceLabel + " — already set on this bot, left as is.");
       } else if (!m.cards.length) {
         var why = " (not offered for these languages)";
         if (m.byProv && m.byProv.length && v.model)
@@ -4492,7 +4858,14 @@
       var spLabel = "Voice speed → " + rawSpeed;
       var radios = speedRadios();
       for (var sw = 0; sw < 10 && !radios.length; sw++) { await sleep(200); radios = speedRadios(); }
-      if (!radios.length) failed.push(spLabel + " (speed options not found" + (cards().some(checked) ? ")" : " — no voice is picked)"));
+      var wantN0 = typeof rawSpeed === "number" ? rawSpeed : v2NumText(rawSpeed);
+      if (wantN0 === null && V2_NAMED_SPEED.hasOwnProperty(lc(rawSpeed))) wantN0 = V2_NAMED_SPEED[lc(rawSpeed)];
+      if (!radios.length && voiceKept) {
+        // The voice was left as it was (no card clicked), so its speed options
+        // never opened. Normal speed (1) needs nothing; any other speed is said plainly.
+        if (!(wantN0 !== null && numEq(wantN0, 1))) failed.push(spLabel + " (the voice was already set, so its speed options didn't open — set the speed by hand)");
+      }
+      else if (!radios.length) failed.push(spLabel + " (speed options not found" + (cards().some(checked) ? ")" : " — no voice is picked)"));
       else {
         var texts = radios.map(function (r) { return d.norm(r.textContent); });
         var wantNum = typeof rawSpeed === "number" ? rawSpeed : v2NumText(rawSpeed);
@@ -4848,6 +5221,7 @@
   // config: parsed magicport.json ; dest: platform of THIS page ; ctx: hooks
   async function run(config, dest, ctx) {
     ctx = ctx || {};
+    toolsRunCreated = {}; toolsSwitchOff = null;   // M8: this run's tools only
     // Progress for the caller (kept so an interrupted run can still be reported).
     function emitStep(x) { try { if (x && typeof ctx.onStep === "function") ctx.onStep(x); } catch (e) {} }
     dest = dest || window.MagicPort.hostPlatform();
@@ -4859,10 +5233,23 @@
     }
 
     // order: variables -> tools -> prompt -> language/voice -> LLM and STT ->
-    // call config -> analysis -> events. LLM/STT and Call Config exist only in
+    // call config -> analysis -> events (new UI, empty main prompt: the prompt
+    // moves up right after a HELD step -- see below). LLM/STT and Call Config exist only in
     // a zip from a 2-field source; without their data they are not run at all
     // (no result row), so a 5-field zip behaves exactly as before.
     var md = mapped.data || {};
+    // "What to migrate": tool phases left unticked are not created (the others are).
+    var skipPh = (ctx.skipPhases && typeof ctx.skipPhases === "object") ? ctx.skipPhases : {};
+    var phSkipped = [];
+    if (md.tools && Object.keys(skipPh).length) {
+      var keptTools = {};
+      Object.keys(md.tools).forEach(function (ph) {
+        var had = Array.isArray(md.tools[ph]) && md.tools[ph].length;
+        if (skipPh[ph] === true && had) phSkipped.push("tools:" + ph);
+        keptTools[ph] = skipPh[ph] === true ? [] : md.tools[ph];
+      });
+      md = Object.assign({}, md, { tools: keptTools });
+    }
     var ls = md.llmStt;
     var hasLlmStt = !!(ls && ((ls.llm && (ls.llm.provider || ls.llm.model)) || (ls.stt && (ls.stt.provider || ls.stt.model))));
     var hasCallConfig = !!(md.callConfig && typeof md.callConfig === "object" && Object.keys(md.callConfig).length);
@@ -4881,7 +5268,28 @@
     }));
     if (hasCallConfig) steps.push(named("callConfig", function () { return dash2CallConfig(md.callConfig, ctx); }));
     steps.push(named("analysis", function () { return dash2Analysis(md.analysis || { prompt: "", keys: [] }, ctx); }));
-    steps.push(named("events", function () { return dash2Events(md.events, md.eventsExact === true); }));
+    steps.push(named("events", function () { return dash2Events(md.events, md.eventsExact === true, ctx); }));
+    // "What to migrate" (v5.2.0): sections the user left unticked are not run
+    // at all — nothing written, nothing cleared — and are listed as skipped.
+    var SKIPPABLE = { variables: 1, tools: 1, prompt: 1, languageVoice: 1, llmStt: 1, callConfig: 1, analysis: 1, events: 1 };
+    var skip = (ctx.skip && typeof ctx.skip === "object") ? ctx.skip : {};
+    var skipped = [];
+    steps = steps.filter(function (s) {
+      if (SKIPPABLE[s.sectionName] && skip[s.sectionName] === true) { skipped.push(s.sectionName); return false; }
+      return true;
+    });
+    // The mapping's notes about a skipped part would describe something that
+    // doesn't happen (e.g. "Added system variable …", the webhook swap): drop them.
+    var NOTE_OF = {
+      variables: /^(Variables? '|Added system variable '|\d+ variables? in the file had no name)/,
+      tools: /^Tool '/,
+      analysis: /^(Analysis key|\d+ analysis keys? in the file had no name)/,
+      languageVoice: /^Language code /,
+      events: /^Webhook '/
+    };
+    if (skipped.length) notes = notes.filter(function (n) {
+      return !skipped.some(function (k) { return NOTE_OF[k] && NOTE_OF[k].test(String(n)); });
+    });
     // Every result: { section, ok, failedItems[] } (a hook or a thrown step may
     // return less).
     function normalize(r, name) {
@@ -4898,6 +5306,7 @@
     // section — belt-and-braces against any unsaved-state loss, rather than a
     // single global commit at the very end.
     var stopped = false, globalCommits = 0, commitFailures = [], lastCommittedTab = "", commitRejected = [];
+    var stepTimes = [], runT0 = Date.now();   // seconds per step, shown in the report
     // New UI: one page-wide Save. Every Save pressed during a step is in
     // v2SaveLog; a rejected one FAILS that step, and changes a step left pending
     // are saved right after it (and attributed to it). When that fails too, the
@@ -4920,6 +5329,38 @@
     var promptIdx = -1;
     steps.forEach(function (s, ix) { if (s.sectionName === "prompt") promptIdx = ix; });
     var held = [];          // steps whose changes wait for the prompt (empty main prompt)
+
+    // Rollback ledger: what THIS run created on the destination, by kind. Filled
+    // from each step's createdNames (and, for a step whose changes a LATER Save
+    // stored, its pendingNames). Nothing is ever deleted by the import, so this
+    // is the list to remove by hand to undo a partial run.
+    var ledger = { variables: [], tools: {}, webhooks: [], analysisKeys: [] };
+    var LEDGER_KIND = { variables: "variables", events: "webhooks", analysis: "analysisKeys" };
+    function track(r, names) {
+      if (!r) return;
+      var list = names || r.createdNames;
+      if (!list) return;
+      if (r.section === "tools") {
+        if (Array.isArray(list)) return;
+        Object.keys(list).forEach(function (ph) {
+          var dst = ledger.tools[ph] = ledger.tools[ph] || [];
+          (list[ph] || []).forEach(function (n) { pushOnce(dst, n); });
+        });
+        return;
+      }
+      var kind = LEDGER_KIND[r.section];
+      if (kind && Array.isArray(list)) list.forEach(function (n) { if (n) pushOnce(ledger[kind], String(n)); });
+    }
+    function ledgerLines() {
+      var out = [];
+      if (ledger.variables.length) out.push("variables: " + ledger.variables.join(", "));
+      Object.keys(ledger.tools).forEach(function (ph) {
+        if (ledger.tools[ph].length) out.push("tools (" + (PHASE_TAB[ph] || ph) + "): " + ledger.tools[ph].join(", "));
+      });
+      if (ledger.webhooks.length) out.push("webhooks: " + ledger.webhooks.join(", "));
+      if (ledger.analysisKeys.length) out.push("analysis keys: " + ledger.analysisKeys.join(", "));
+      return out;
+    }
     // Apply the Saves logged since index `from` to the step result r.
     function v2ApplySaves(r, from) {
       v2SaveLog.slice(from).forEach(function (e) {
@@ -4978,8 +5419,11 @@
     // Run a step again to read it back after a later Save stored its changes.
     async function v2Reread(j, prev, note) {
       var again, from2 = v2SaveLog.length;
+      // a later Save stored what this step had left on the page
+      track(prev, prev.pendingNames);
       try { again = await steps[j](); } catch (e) { return prev; }
       again = normalize(again, prev.section);
+      track(again);
       if (typeof again.created === "number" && typeof prev.alreadyPresent === "number" && typeof again.alreadyPresent === "number") {
         var moved = again.alreadyPresent - prev.alreadyPresent;
         if (moved > 0) { again.created += moved; again.alreadyPresent -= moved; }
@@ -5024,9 +5468,12 @@
       var v2Now = isV2();
       if (v2Now !== v2) { v2Swapped = true; v2 = v2Now; }
       var logFrom = v2SaveLog.length;
+      var stepT0 = Date.now();
       try { r = await steps[i](); } catch (e) { r = { section: steps[i].sectionName || ("step" + i), ok: false, reason: String(e), failedItems: [] }; }
+      stepTimes.push((steps[i].sectionName || ("step" + i)) + " " + Math.round((Date.now() - stepT0) / 1000) + " s");
       r = normalize(r, steps[i].sectionName || ("step" + i));
       results.push(r);
+      track(r);
       if (v2) v2ApplySaves(r, logFrom);
       if (r && r.stop) { stopped = true; break; } // auth redirect — stop, report where we got to
       // the section save may have bounced us to login — don't commit into the void
@@ -5035,6 +5482,27 @@
       if (v2) {
         if (await v2CommitAfter(r, logFrom, i)) results[results.length - 1] = r = await v2Reread(i, r, "Read back again after a later Save stored its changes.");
         if (dom().isAuthRedirect()) { results.push(authStop("commit")); stopped = true; break; }
+        // Empty main prompt and this step's save is HELD: nothing reaches the
+        // server until the prompt is saved, so run the prompt NEXT -- before
+        // Tools, which save at once and bind variables that must already exist
+        // on the server. results[] keeps lining up with steps[]: only steps
+        // that haven't run yet move.
+        if (held.length && promptIdx > i + 1) {
+          var pStep = steps.splice(promptIdx, 1)[0];
+          steps.splice(i + 1, 0, pStep);
+          promptIdx = i + 1;
+          var nextName = steps[i + 2] ? v2Label(tabLabelOf(steps[i + 2].sectionName)) : "the other sections";
+          notes.push("The main prompt was empty on this bot, so the prompt was written before " + nextName +
+            " — this dashboard saves nothing else until the prompt is there.");
+          // Tools can't come first: their Variable rows list only SAVED variables
+          // (checked live on QA 2026-11-27), and these are saved with the prompt.
+          // So the prompt's API chips ({{send_payment_link}}) are written before
+          // their APIs exist and may show red with an "isn't defined — Create"
+          // banner until Tools adds them. Create there makes a custom VARIABLE.
+          var apiTools = md.tools || {};
+          if (["pre_call", "on_call"].some(function (ph) { return Array.isArray(apiTools[ph]) && apiTools[ph].length; }))
+            notes.push("Pre-call / on-call API chips in the prompt may show red with a “variable isn't defined — Create” banner until the Tools step adds those APIs. Don't click Create for an API name — it makes a custom variable instead.");
+        }
         if (i === promptIdx && held.length) {
           // The prompt's Save carried the held steps' changes: read them back,
           // or say they were not saved.
@@ -5097,6 +5565,7 @@
         try { again = await steps[j](); } catch (e) { again = { section: prev.section, ok: false, reason: String(e), failedItems: [] }; }
         again = normalize(again, prev.section);
         again.retried = true; results[j] = again;
+        track(again);
         if (v2) v2ApplySaves(again, logFrom2);
         if (again.stop) { stopped = true; break; }
         if (dom().isAuthRedirect()) { results.push(authStop("commit")); stopped = true; break; }
@@ -5152,7 +5621,60 @@
       (r.leftovers || []).forEach(function (n) { if (n && leftovers.indexOf(n) === -1) leftovers.push(n); });
     });
 
-    return { ok: results.every(function (r) { return r.ok; }), results: results, notes: notes, warnings: warnings, leftovers: leftovers };
+    // M8: tools save the moment they are added. When the run did not get the
+    // prompt saved (it stopped, failed, or never reached it), the tools THIS
+    // run created would be live next to the bot's OLD prompt: switch them OFF
+    // (never delete). Not when the page is on another bot now, and not after
+    // a saved prompt (it may already rely on them). Tools that existed before
+    // the run are never in this list.
+    Object.keys(toolsRunCreated || {}).forEach(function (ph) {
+      var dst = ledger.tools[ph] = ledger.tools[ph] || [];
+      (toolsRunCreated[ph] || []).forEach(function (n) { pushOnce(dst, n); });
+    });
+    var promptR = results.filter(function (r) { return r && r.section === "prompt"; })[0];
+    var toolsMade = Object.keys(ledger.tools).some(function (ph) { return ledger.tools[ph].length; });
+    // Roll back only when the prompt was NOT saved (not for a prompt step that
+    // saved with a warning, e.g. an empty field skipped): a saved prompt may call them.
+    // A prompt the user chose not to migrate is not "unsaved": the tools stay as made.
+    var promptSaved = skipped.indexOf("prompt") !== -1 ? true : !!promptR && !promptR.stop && (promptR.saved
+      ? !(promptR.saved === "failed" || promptR.saved === "blocked" ||
+          (promptR.saved === "unconfirmed" && /Save didn't finish/.test(String(promptR.reason || ""))))
+      : !!promptR.ok);
+    if (toolsMade && !promptSaved) {
+      var rbMoved = "";
+      try { rbMoved = (ctx && typeof ctx.guard === "function") ? String(ctx.guard() || "") : ""; } catch (e) { rbMoved = ""; }
+      var rb = { off: [], notOff: [] };
+      if (rbMoved || dom().isAuthRedirect() || typeof toolsSwitchOff !== "function") {
+        var rbWhy = rbMoved ? "the page is on another bot now" : dom().isAuthRedirect() ? "signed out" : "no tools step to switch them off";
+        Object.keys(ledger.tools).forEach(function (ph) {
+          ledger.tools[ph].forEach(function (n) { rb.notOff.push((PHASE_TAB[ph] || ph) + ": " + n + " (" + rbWhy + ")"); });
+        });
+      } else {
+        try { rb = await toolsSwitchOff(ledger.tools); }
+        catch (e) {
+          rb = { off: [], notOff: [] };
+          Object.keys(ledger.tools).forEach(function (ph) {
+            ledger.tools[ph].forEach(function (n) { rb.notOff.push((PHASE_TAB[ph] || ph) + ": " + n + " (error: " + String((e && e.message) || e) + ")"); });
+          });
+        }
+      }
+      var rbLead = "The prompt was not saved, so the tools this run added were rolled back by switching them OFF (nothing was deleted)";
+      if (rb.off.length) notes.push(rbLead + " — switched off: " + rb.off.join(", ") + ".");
+      if (rb.notOff.length) {
+        var rbLine = "Tools this run added that could NOT be switched off — turn them off by hand: " + rb.notOff.join(", ") + ".";
+        notes.push(rbLine);
+        if (warnings.indexOf(rbLine) === -1) warnings.push(rbLine);
+      }
+    }
+
+    // Partial run: say what it created, so it can be rolled back by hand.
+    var allOk = results.every(function (r) { return r.ok; });
+    var made = ledgerLines();
+    if ((stopped || !allOk) && made.length)
+      notes.push("Created by this run — remove by hand to roll back: " + made.join("; ") + ".");
+
+    if (stepTimes.length) notes.push("Time taken: " + Math.round((Date.now() - runT0) / 1000) + " s in all — " + stepTimes.join(", ") + ".");
+    return { ok: allOk, results: results, notes: notes, warnings: warnings, leftovers: leftovers, created: ledger, skipped: skipped.indexOf("tools") !== -1 ? skipped : skipped.concat(phSkipped) };
   }
 
   window.MagicPortImport = {
