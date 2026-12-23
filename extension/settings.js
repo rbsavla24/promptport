@@ -1,5 +1,5 @@
 /*
- * settings.js — the toolbar switches (v5.9.2).
+ * settings.js — the toolbar switches (v5.9.6).
  *
  * One main switch and one switch per tool, kept in chrome.storage.local (on
  * this computer only, never synced) until the person changes them:

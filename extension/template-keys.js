@@ -1,5 +1,5 @@
 /*
- * template-keys.js  (ISOLATED world) — v5.9.2
+ * template-keys.js  (ISOLATED world) — v5.9.6
  *
  * Voicebot POC admin, template editor (voicebot-poc-demo.qa.devrezolv.com, and the
  * same app at voicebot-poc-demo.devrezolv.com / voicebot-poc-demo.gorezolv.com;

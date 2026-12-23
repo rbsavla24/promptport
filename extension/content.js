@@ -2095,6 +2095,28 @@
   // ("@((greetings.date)) → {{greetings}}"); info.names maps each chip id to the
   // source references that became it (to spot two API names that collapse
   // into one chip). Both feed the import notes.
+  // v5.9.3: Ringg's built-in End Call tool (@||end_call||) has no chip on any
+  // other destination (Magic Port never copies Ringg's built-in tools), so on a
+  // non-Ringg destination (Rezolv, POC) it is pasted as the plain text
+  // "[END CALL]" — never as a {{end_call}} chip. Any case; "_", "-", space or
+  // "\_" between the words; the table-cell form "@\|\|end\_call\|\|" too.
+  // Code (``` fences, `inline`) is left as written, like every other reference.
+  // Already in brackets ("[@||end_call||]", "[@||end_call|| — no query check]",
+  // PromptSmith's form; "\[…" from an export) → that "[" is reused, so it reads
+  // "[END CALL]" / "[END CALL — no query check]", never "[[END CALL]]".
+  var END_CALL_REF_RE = /(\\?\[)?(?<![A-Za-z0-9_])@(?:\|\||\\\|\\\|)[ \t]*end(?:[ \t_-]|\\_)*call[ \t]*(?:\|\||\\\|\\\|)/gi;
+  function endCallText(all, open) { return open ? open + "END CALL" : "[END CALL]"; }
+  function endCallRefsMd(md) {
+    var s = String(md == null ? "" : md);
+    if (!/end/i.test(s) || s.indexOf("@") === -1) return s;
+    var inFence = fenceTracker();
+    return s.split("\n").map(function (line) {
+      if (inFence(line) || line.indexOf("@") === -1) return line;
+      return line.split(/(`+[^`]*?`+)/).map(function (seg, i) {
+        return i % 2 ? seg : seg.replace(END_CALL_REF_RE, endCallText);
+      }).join("");
+    }).join("\n");
+  }
   function rezolvApiRefsMd(md, info) {
     var inFence = fenceTracker();
     // Indented code block (4 spaces / a tab): starts after a blank line (or at
@@ -2951,6 +2973,16 @@
     // Rezolv: the FILE's API references become chips — converted here, before
     // any merge, so sections the bot keeps are never rewritten.
     var apiFieldNote = "";
+    // Not Ringg (Rezolv or POC): Ringg's End Call tool becomes "[END CALL]".
+    if (isTwoField()) {
+      var ecP = {}, ecN = 0;
+      Object.keys(P).forEach(function (k) {
+        ecP[k] = endCallRefsMd(P[k]);
+        if (ecP[k] !== P[k]) ecN += (String(P[k]).match(END_CALL_REF_RE) || []).length;
+      });
+      if (ecN) notes.push("Ringg's End Call tool (@||end_call||) was pasted as [END CALL] — " + ecN + " place" + (ecN === 1 ? "" : "s") + ".");
+      P = ecP;
+    }
     if (isTwoField() && d2NewUi()) {
       var conv = {}, infoBy = {};
       Object.keys(P).forEach(function (k) { infoBy[k] = { fields: [], names: {} }; conv[k] = rezolvApiRefsMd(P[k], infoBy[k]); });
@@ -5602,11 +5634,26 @@
         // (PPUnzip parses the buffer once; readZipSource reuses that result.)
         return peekMagicPort(buf).then(function (mp) {
           if (mp && mp.error) { unlock(); renderImportPlan({ error: mp.error }, null); return; }
+          // v5.9.4: Magic Port only migrates onto a 2-field bot. Anywhere else
+          // (Ringg) a Magic Port ZIP — PromptPort's own or PromptSmith's — imports
+          // its PROMPT files only, through the normal review (diff, Confirm, Undo).
+          if (mp && window.MagicPort.hostPlatform() !== window.MagicPort.DASH2 && ppOn("prompt")) {
+            return readZipSource(buf).then(function (src) {
+              if (src && !src.error) src.notes = (src.notes || []).concat([MP_PROMPT_ONLY_NOTE]);
+              return beginImport(src);
+            }).then(unlock, function (e) { unlock(); throw e; });
+          }
           if (mp && !ppOn("magic")) { unlock(); renderImportPlan({ error: ppOffText("Magic Port") }, null); return; }
           if (mp) { unlock(); renderMagicPortConfirm(mp.config, buf); return; }
           // otherwise the existing prompt-only import
           if (!ppOn("prompt")) { unlock(); renderImportPlan({ error: ppOffText("Main Prompt") }, null); return; }
-          return readZipSource(buf).then(beginImport).then(unlock, function (e) { unlock(); throw e; });
+          return readZipSource(buf).then(function (src) {
+            // A Magic Port ZIP where Magic Port isn't available (the POC page):
+            // only its prompt is imported — say so, as on Ringg.
+            if (src && !src.error && (src.unmatched || []).some(function (n) { return /(^|[\/\\])magicport\.json$/i.test(String(n)); }))
+              src.notes = (src.notes || []).concat([MP_PROMPT_ONLY_NOTE]);
+            return beginImport(src);
+          }).then(unlock, function (e) { unlock(); throw e; });
         });
         });
       }).catch(function (err) { unlock(); renderImportPlan({ error: importErrorText(err) }, null); });
@@ -5658,6 +5705,7 @@
     return { config: config, names: names };
   }
   var MP_DAMAGED = "This Magic Port file is damaged — export it again.";
+  var MP_PROMPT_ONLY_NOTE = "This is a Magic Port file. On this page only its prompt is imported — variables, analysis, tools and webhooks are not changed.";
   var MP_AMBIGUOUS = "This file has more than one magicport.json — re-export it with Magic Port.";
   // magicport.json must have the shapes the confirm screen and the engine read:
   // objects where objects go, lists where lists go, a text bot name. (A missing
@@ -6767,7 +6815,7 @@
           // 2026-11-03). Paste HTML as HTML — through the same sanitizer as
           // every other import (the file is untrusted input).
           var isHtml = /^\s*</.test(t) && /<\/(p|h[1-6]|ul|ol|li|span|div|strong|em)>/i.test(t);
-          var html = isHtml ? sanitizeHtml(t) : mdToHydratedHtml(isTwoField() && d2NewUi() ? rezolvApiRefsMd(t) : t);   // the imported analysis prompt
+          var html = isHtml ? sanitizeHtml(t) : mdToHydratedHtml(isTwoField() ? (d2NewUi() ? rezolvApiRefsMd(endCallRefsMd(t)) : endCallRefsMd(t)) : t);   // the imported analysis prompt
           return await pasteHtmlIntoEditor(editorEl, html);
         } catch (e) { return false; }
       }
@@ -8259,6 +8307,8 @@
   // never changed. Checked live (read-only) 2026-12-02 on both dashboards.
   var AK_FILE = "post-call-analysis-keys.json";
   var AK_MARK = "promptport/post-call-analysis-keys";
+  // source.dashboard in a keys file → the name shown in "From: …" (an unknown one shows none)
+  var AK_SOURCES = { __proto__: null, ringg: "Ringg", "rezolv-voicebot": "Rezolv voicebot", "rezolv-template": "POC template", promptsmith: "PromptSmith" };
   var AK_MAX = 300;
   // The sample file for the Import tab's "Download sample": an Excel workbook —
   // Keys sheet (name, type, default; one example row; type = a dropdown of the 7
@@ -8720,6 +8770,14 @@
     (r.warnings || []).forEach(function (x) { out.notes.push(x); });
     out.saved = r.saved || (r.ok ? "saved" : "failed");
     if (r.reason) out.saveText = r.reason;
+    // v5.9.6: the step stopped before any key (the section didn't open, the page
+    // went to sign-in …): it returns a reason but no failed items. Say so — it
+    // used to end as "Nothing to add — the bot already has every key".
+    if (!r.ok && !out.added.length && !out.failed.length) {
+      out.saved = "failed";
+      out.failed.push("Nothing was imported: " + (r.reason === "auth-redirect" ? "the page asked you to sign in again. Sign in, then import again."
+        : String(r.reason || "the page didn't take the keys").replace(/[.\s]+$/, "") + ". Reload the page, then import again."));
+    }
     return out;
   }
 
@@ -8753,7 +8811,7 @@
     var ht = el("div");
     ht.appendChild(el("div", "rs-donehead-t", out.added.length
       ? (out.saved === "saved" ? "Post-call analysis keys saved" : "Keys added — save not confirmed")
-      : (bad ? "No keys were added" : "Nothing to add — the bot already has every key")));
+      : (bad || !savedOk ? "No keys were added" : "Nothing to add — the bot already has every key")));
     ht.appendChild(el("div", "rs-donehead-s", out.added.length
       ? (out.saved === "saved" ? out.added.length + " added and saved. Keys already on the bot were left as they were."
         : "Check the page and press Save if it still shows unsaved changes." + (out.saveText ? " (" + out.saveText + ")" : ""))
@@ -8761,7 +8819,7 @@
     head.appendChild(ht);
     panel.appendChild(head);
     if (parsed && parsed.fromCsv) panel.appendChild(el("div", "rs-note", "From: a CSV file"));
-    else if (parsed && (parsed.source || parsed.bot)) panel.appendChild(el("div", "rs-note", "From: " + (parsed.bot || "a bot") + (parsed.source ? " (" + (parsed.source === "ringg" ? "Ringg" : "Rezolv voicebot") + ")" : "")));
+    else if (parsed && (parsed.source || parsed.bot)) panel.appendChild(el("div", "rs-note", "From: " + (parsed.bot || "a bot") + (AK_SOURCES[parsed.source] ? " (" + AK_SOURCES[parsed.source] + ")" : "")));
     out.added.forEach(function (n) { panel.appendChild(lineRow("✓", null, n, out.saved === "saved" ? "added" : "added, not saved")); });
     out.present.forEach(function (n) { panel.appendChild(lineRow("=", null, n, "already on the bot")); });
     out.failed.forEach(function (n) { panel.appendChild(lineRow("✕", null, n)); });

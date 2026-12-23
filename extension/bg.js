@@ -1,4 +1,4 @@
-/* bg.js — service worker (v5.9.2): keeps the toolbar icon's OFF badge right
+/* bg.js — service worker (v5.9.6): keeps the toolbar icon's OFF badge right
    from browser start, install and every switch change (no popup needed). */
 "use strict";
 var KEY = "ppSwitches";
