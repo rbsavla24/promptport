@@ -6,7 +6,7 @@
 
 Back up a bot in one click. Move a prompt between assistants or between platforms. Review every change before it touches the page.
 
-![Version](https://img.shields.io/badge/version-5.9.2-1a1a1a)
+![Version](https://img.shields.io/badge/version-5.9.6-1a1a1a)
 ![Chrome](https://img.shields.io/badge/Chrome-Manifest%20V3-1a1a1a)
 ![Privacy](https://img.shields.io/badge/data-never%20leaves%20your%20browser-1a1a1a)
 ![License](https://img.shields.io/badge/license-MIT-1a1a1a)
@@ -25,6 +25,9 @@ Back up a bot in one click. Move a prompt between assistants or between platform
 
 - **Toolbar switches (5.8):** click the PromptPort icon for one main ON/OFF switch and one switch per tool (Main Prompt, Post Call Analysis, Magic Port, Call recording). OFF by default; the icon shows an OFF badge while it is off.
 - **Magic Port webhooks (5.9):** the 5-field greenbot callback is mapped to the 2-field voicebot webhook however it is written (http/https, any case, trailing "/", query kept). Duplicate addresses are added once.
+- **End Call (5.9.3):** `@||end_call||` is pasted as `[END CALL]` anywhere other than the 5-field dashboard, with no double brackets.
+- **Magic Port ZIPs on the 5-field dashboard (5.9.4–5.9.5):** the prompt inside is imported with the usual review and Undo, and a note says that nothing else is changed.
+- **Clearer keys import (5.9.6):** if the keys can't be added, the results say so and why; "From:" names the right source.
 - **Two tabs (5.5–5.9):** each tab keeps its own imports and progress; two tabs can't migrate onto the same bot, and Migrate stays ready for a retry.
 - **Background tabs (5.5):** keys imports, Remove all and Replace keep going when you switch tabs.
 - **Faster keys import (5.5–5.6):** keys are added grouped by type, with no fixed waits — about twice as fast.
@@ -149,14 +152,14 @@ flowchart LR
 
 PromptPort is a standard Chrome (Manifest V3) extension. It should also load in other Chromium browsers such as Edge and Brave (tested on Chrome).
 
-1. Download `PromptPort-v5.9.2.zip` from [**Releases**](../../releases/latest) and unzip it into a folder you'll keep.
+1. Download `PromptPort-v5.9.6.zip` from [**Releases**](../../releases/latest) and unzip it into a folder you'll keep.
    *(Or clone this repository and use the `extension` folder.)*
 2. Open `chrome://extensions` and switch on **Developer mode** (top right).
 3. Click **Load unpacked** and select the unzipped folder (the one containing `manifest.json`).
 4. Click the PromptPort icon in the Chrome toolbar and turn on the main switch and the tools you want. **Everything is OFF after install and after each update.**
 5. Open an assistant on the 5-field dashboard, or a voice agent on the 2-field dashboard. The PromptPort button appears in the bottom-right corner.
 
-> **Already have an older PromptPort installed?** This version is listed as *PromptPort 5.9*, its button carries a small tag with the full version (for example "v5.9.2"), and it runs in its own page container, so it can sit next to an older copy without either one interfering.
+> **Already have an older PromptPort installed?** This version is listed as *PromptPort 5.9*, its button carries a small tag with the full version (for example "v5.9.6"), and it runs in its own page container, so it can sit next to an older copy without either one interfering.
 
 > **Work laptop with managed extensions?** Ask your IT admin to allow the extension. The [permissions](#permissions) section below is written for them.
 
