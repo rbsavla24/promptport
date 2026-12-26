@@ -6,7 +6,7 @@
 
 Back up a bot in one click. Move a prompt between assistants or between platforms. Review every change before it touches the page.
 
-![Version](https://img.shields.io/badge/version-5.9.6-1a1a1a)
+![Version](https://img.shields.io/badge/version-6.1-1a1a1a)
 ![Chrome](https://img.shields.io/badge/Chrome-Manifest%20V3-1a1a1a)
 ![Privacy](https://img.shields.io/badge/data-never%20leaves%20your%20browser-1a1a1a)
 ![License](https://img.shields.io/badge/license-MIT-1a1a1a)
@@ -21,7 +21,17 @@ Back up a bot in one click. Move a prompt between assistants or between platform
 
 ---
 
-## What's new in v5
+## What's new in v6
+
+- **Import keys on several bots at once (6.1):** a post-call analysis keys import now keeps going in a background tab on both dashboards. Start it in each tab and move on. On the 2-field dashboard, a key that fails three times in the background waits until that tab is in front.
+- **Faster on the 5-field dashboard (6.1):** the fixed waits between keys are gone.
+- **More file types (6.1):** Import keys takes the `.json` from Export keys on its own, the same JSON saved as `.md` or `.txt`, or (5-field and 2-field dashboards, Import keys button only) a `.md` that holds only a table with `name` and `type` columns, besides `.zip` and `.csv`. A prompt file picked by mistake is not taken for keys.
+- **Keys import presses Save (6.0):** also when the page already had unsaved changes; those are saved with it, and the result says so. If a key could not be added on such a page, Save is left to you.
+- **Remove all with unsaved changes (6.0):** it still downloads a backup first and never presses Save.
+- **Client analysis download (6.0):** on the 2-field dashboard's Call history, a Download button saves the open call's analysis as JSON, together with the call details (customer name and the call's variables). Treat the file as customer data.
+
+<details>
+<summary>What was new in v5</summary>
 
 - **Toolbar switches (5.8):** click the PromptPort icon for one main ON/OFF switch and one switch per tool (Main Prompt, Post Call Analysis, Magic Port, Call recording). OFF by default; the icon shows an OFF badge while it is off.
 - **Magic Port webhooks (5.9):** the 5-field greenbot callback is mapped to the 2-field voicebot webhook however it is written (http/https, any case, trailing "/", query kept). Duplicate addresses are added once.
@@ -31,6 +41,8 @@ Back up a bot in one click. Move a prompt between assistants or between platform
 - **Two tabs (5.5–5.9):** each tab keeps its own imports and progress; two tabs can't migrate onto the same bot, and Migrate stays ready for a retry.
 - **Background tabs (5.5):** keys imports, Remove all and Replace keep going when you switch tabs.
 - **Faster keys import (5.5–5.6):** keys are added grouped by type, with no fixed waits — about twice as fast.
+
+</details>
 
 Full details: [`extension/CHANGELOG.md`](extension/CHANGELOG.md).
 
@@ -80,11 +92,11 @@ Since v5, two optional tools also run on two more sites: **Post Call Analysis** 
 - Drop a **.zip** or a single **.md** file onto the panel.
 - PromptPort recognises the format by itself — 5-bucket, 2-bucket, a single section, or a file with section headings — and maps it to the right fields.
 - **You see the diff first.** Every field shows lines added and removed, with a "See changes" view. Fields that already match are skipped.
-- Nothing is overwritten until you press **Confirm import**, and nothing is saved until **you** press Save on the page.
+- Nothing is overwritten until you press **Confirm import**, and nothing is saved until **you** press Save on the page. (A post-call analysis keys file is different: it starts at once, adds only the missing keys and presses Save itself on the 5-field and 2-field dashboards.)
 - `@{{variables}}` in your file become real variable chips in the editor.
 
 ### Undo anything
-- An **automatic backup** is taken right before every import.
+- An **automatic backup** is taken right before every prompt import.
 - **Undo import** restores the exact previous content — even after you've switched tabs or closed the panel.
 - If you edited a field after importing, PromptPort warns you before Undo replaces those edits.
 - **Download backup** saves the "before" version as a ZIP.
@@ -144,7 +156,7 @@ flowchart LR
 ### Private by design
 - Runs entirely in your browser. **No servers, no analytics, no tracking.** Your prompts are never sent anywhere.
 - Only activates on the supported sites.
-- The prompt import never clicks Save for you — you review it and save it yourself. **Magic Port is the exception**: a configuration import has to commit each section as it goes, so it saves on your behalf, behind a consent checkbox.
+- The prompt import never clicks Save for you — you review it and save it yourself. There are two exceptions. **Magic Port** has to commit each section as it goes, so it saves on your behalf, behind a consent checkbox. **Post-call analysis keys import** presses Save once at the end on the 5-field and 2-field dashboards (not on the template pages).
 
 ---
 
@@ -152,14 +164,14 @@ flowchart LR
 
 PromptPort is a standard Chrome (Manifest V3) extension. It should also load in other Chromium browsers such as Edge and Brave (tested on Chrome).
 
-1. Download `PromptPort-v5.9.6.zip` from [**Releases**](../../releases/latest) and unzip it into a folder you'll keep.
+1. Download `PromptPort-v6.1.zip` from [**Releases**](../../releases/latest) and unzip it into a folder you'll keep.
    *(Or clone this repository and use the `extension` folder.)*
 2. Open `chrome://extensions` and switch on **Developer mode** (top right).
 3. Click **Load unpacked** and select the unzipped folder (the one containing `manifest.json`).
-4. Click the PromptPort icon in the Chrome toolbar and turn on the main switch and the tools you want. **Everything is OFF after install and after each update.**
+4. Click the PromptPort icon in the Chrome toolbar and turn on the main switch and the tools you want. **Everything is OFF after a fresh install** (loading a new folder counts as one); updating in place keeps your switches.
 5. Open an assistant on the 5-field dashboard, or a voice agent on the 2-field dashboard. The PromptPort button appears in the bottom-right corner.
 
-> **Already have an older PromptPort installed?** This version is listed as *PromptPort 5.9*, its button carries a small tag with the full version (for example "v5.9.6"), and it runs in its own page container, so it can sit next to an older copy without either one interfering.
+> **Already have an older PromptPort installed?** This version is listed as *PromptPort 6.1*, its button carries a small tag with the version ("v6.1"), and it runs in its own page container, so it can sit next to an older copy without either one interfering.
 
 > **Work laptop with managed extensions?** Ask your IT admin to allow the extension. The [permissions](#permissions) section below is written for them.
 
@@ -249,17 +261,17 @@ Writing files by hand? A line break you type stays a line break, and `@{{variabl
 | `storage` | Keeps the toolbar ON/OFF switches on this computer only (`chrome.storage.local`). Nothing is synced or sent anywhere. |
 | Host access to the supported dashboards (listed in `manifest.json`) | The only sites the extension runs on. A QA host is included so a migration can be rehearsed before touching production. |
 
-On the 5-field dashboard, a small page script notices the assistant data the dashboard already loads, which helps name your ZIP files. It only ever repeats read-only requests, never a save.
+On the 5-field dashboard, a small page script notices the assistant data the dashboard already loads, which helps name your ZIP files. It only ever repeats read-only requests, never a save. On the 2-field dashboard it also reads the open call's record from the page when you press Download on Client analysis, and on both dashboards it keeps the page's menus working in a background tab while a keys import runs. Neither makes a request.
 
 ---
 
 ## FAQ
 
 **Does PromptPort save anything to the dashboard?**
-For a prompt import, no — it writes into the editor exactly as if you had pasted it, and you review it and press Save yourself. **Magic Port is different**: it migrates a whole configuration, so it has to press Save for you, section by section. That import asks you to tick a consent box first, and it only ever adds — it never deletes anything already on the destination bot.
+For a prompt import, no — it writes into the editor exactly as if you had pasted it, and you review it and press Save yourself. **Magic Port is different**: it migrates a whole configuration, so it has to press Save for you, section by section. That import asks you to tick a consent box first, and it only ever adds — it never deletes anything already on the destination bot. **Post-call analysis keys import** also presses Save at the end on the 5-field and 2-field dashboards (2-field: the redesigned sidebar layout only), without a consent box; it adds missing keys and leaves the ones already on the bot as they are.
 
 **What if an import goes wrong?**
-Click **Undo import** — on the results screen or later from the Import tab. Every import is backed up first, and you can download that backup as a ZIP.
+Click **Undo import** — on the results screen or later from the Import tab. Every prompt import is backed up first, and you can download that backup as a ZIP. Undo covers the prompt fields only: a post-call analysis keys import has no Undo, so use **Export keys** first if you want a copy.
 
 **Will my variables survive?**
 Yes. Chips export as `@{{name}}` and come back as real chips on import. Find & replace never edits a chip's name.
