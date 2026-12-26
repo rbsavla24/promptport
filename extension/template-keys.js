@@ -1,5 +1,5 @@
 /*
- * template-keys.js  (ISOLATED world) — v5.9.6
+ * template-keys.js  (ISOLATED world) — v6.1
  *
  * Voicebot POC admin, template editor (voicebot-poc-demo.qa.devrezolv.com, and the
  * same app at voicebot-poc-demo.devrezolv.com / voicebot-poc-demo.gorezolv.com;
@@ -42,6 +42,7 @@
     var hidden = false;
     try { hidden = document.visibilityState === "hidden"; } catch (e) {}
     if (!hidden || ms > 5000 || typeof MessageChannel !== "function") return new Promise(function (r) { setTimeout(r, ms); });
+    if (typeof window.PPHiddenSleep === "function") return window.PPHiddenSleep(ms);   // v6.1: timed by the background worker
     return new Promise(function (r) {
       var end = Date.now() + ms, ch = new MessageChannel();
       ch.port1.onmessage = function () {
@@ -230,10 +231,36 @@
     if (u8.indexOf(0) !== -1) return txt;
     try { return new TextDecoder("windows-1252").decode(u8); } catch (e) { return txt; }
   }
+  // The keys-file JSON inside a text, or "" (v6.1). It must be what the file is
+  // about: outside it only short headings, code fences and one short line may
+  // stand — a prompt that quotes a keys file is never taken for one. A JSON that
+  // never closes (damaged file) is returned to its end, for the "damaged" message.
+  function keysJsonIn(text) {
+    var a = text.search(/\{\s*"format"\s*:\s*"promptport\/post-call-analysis-keys"/);
+    if (a === -1 && text.indexOf('"' + AK_MARK + '"') !== -1) a = text.search(/^\s*\{/);
+    if (a === -1) return "";
+    a = text.indexOf("{", a);
+    var depth = 0, str = false, end = text.length;
+    for (var i = a; i < text.length; i++) {
+      var c = text[i];
+      if (str) { if (c === "\\") i++; else if (c === '"') str = false; }
+      else if (c === '"') str = true;
+      else if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) { end = i + 1; break; }
+    }
+    var rest = (text.slice(0, a) + "\n" + text.slice(end)).replace(/^[ \t]*(#{1,6}[ \t].{0,80}|```.*)$/gm, "").trim();
+    return rest.length > 80 || (rest && /\n/.test(rest)) ? "" : text.slice(a, end);
+  }
   async function readFile(file) {
     var name = String(file.name || "").toLowerCase();
     if (/\.csv$/.test(name)) return parseCsv(decodeText(new Uint8Array(await file.arrayBuffer())));
-    if (!/\.zip$/.test(name)) return { error: "Pick the ZIP from Export keys, or a .csv in the sample format." };
+    if (/\.(json|md|markdown|txt)$/.test(name)) {   // the keys file on its own (v6.1)
+      var txt = decodeText(new Uint8Array(await file.arrayBuffer()));
+      var js = /^PK[\u0003\u0005]/.test(txt) ? "" : keysJsonIn(txt);
+      if (!js) return { error: "That file has no post-call analysis keys — use the .json or .zip from Export keys, or a .csv in the sample format." };
+      return parse(js);
+    }
+    if (!/\.zip$/.test(name)) return { error: "Pick the .zip or .json from Export keys, or a .csv in the sample format." };
     var entries;
     try { entries = await window.PPUnzip.read(await file.arrayBuffer()); } catch (e) { return { error: "That ZIP can't be read." }; }
     var hits = [].slice.call(entries).filter(function (f) {
@@ -420,7 +447,7 @@
   var _pick = null;
   function pickFile() {
     var inp = document.createElement("input");
-    inp.type = "file"; inp.accept = ".zip,.csv,application/zip,text/csv";
+    inp.type = "file"; inp.accept = ".zip,.json,.md,.csv,.txt,application/zip,application/json,text/markdown,text/csv,text/plain";
     inp.style.display = "none";
     _pick = inp;
     inp.addEventListener("change", function () {

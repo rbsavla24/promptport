@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "PromptPort 5.9",
-  "version": "5.9.6",
+  "name": "PromptPort 6.1",
+  "version": "6.1",
   "description": "Export and import voice-bot prompts as markdown ZIPs (5 buckets or 2 buckets), plus Magic Port — migrate a full bot (prompt + configurations) from a 5-field dashboard to a 2-field dashboard.",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -73,7 +73,8 @@
         "magicport-dom.js",
         "magicport.js",
         "magicport-import.js",
-        "content.js"
+        "content.js",
+        "call-analysis.js"
       ],
       "run_at": "document_idle",
       "world": "ISOLATED"

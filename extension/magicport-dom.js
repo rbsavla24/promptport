@@ -33,6 +33,7 @@
     var hidden = false;
     try { hidden = document.visibilityState === "hidden"; } catch (e) {}
     if (!hidden || ms > 5000 || typeof MessageChannel !== "function") return new Promise(function (r) { setTimeout(r, ms); });
+    if (typeof window.PPHiddenSleep === "function") return window.PPHiddenSleep(ms);   // v6.1: timed by the background worker
     return new Promise(function (r) {
       var end = Date.now() + ms, ch = new MessageChannel();
       ch.port1.onmessage = function () {

@@ -1,11 +1,11 @@
 /*
- * settings.js — the toolbar switches (v5.9.6).
+ * settings.js — the toolbar switches (v6.1).
  *
  * One main switch and one switch per tool, kept in chrome.storage.local (on
  * this computer only, never synced) until the person changes them:
  *   on      the whole plugin            (default OFF)
  *   prompt  Main Prompt: export / import / find
- *   keys    Post Call Analysis: keys export / import
+ *   keys    Post Call Analysis: keys export / import; Client analysis download
  *   magic   Magic Port: full-bot export / import
  *   audio   Call recording download button
  * A tool works only when the main switch AND its own switch are on. Every

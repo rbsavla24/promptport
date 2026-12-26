@@ -1530,6 +1530,7 @@
     var keys = analysis.keys || [];
     var before = readV2AnalysisKeys();
     var srcBy = newMap(), wantBy = newMap(), added = [], toggled = [], alreadyPresent = 0;
+    var slowClears = 0;
     for (var i = 0; i < keys.length; i++) {
       if (d.isAuthRedirect()) return authStop("analysis");
       var k = keys[i];
@@ -1574,11 +1575,15 @@
         continue;
       }
       var why = "", fresh = false;   // fresh: this key gets its tries again once the tab is back
-      for (var a = 0; a < 3; a++) {
+      for (var a = 0; a < 4; a++) {
         if (d.isAuthRedirect()) return authStop("analysis");
-        // a try failed while the tab was in the background: wait until it is in
-        // front, then try this key again (the page may not open menus hidden)
-        if (a > 0 && keepGoingHidden && tabHidden()) { await untilVisible(true); if (!fresh) { fresh = true; a = 0; } }
+        // three tries failed. In a background tab: wait until it is in front, then
+        // try this key again, once (the page may not open menus hidden) — except for
+        // a type the page doesn't offer, which being in front can't change (v6.1)
+        if (a === 3) {
+          if (fresh || !keepGoingHidden || !tabHidden() || /could not be chosen \(not offered/.test(why)) break;
+          await untilVisible(true); fresh = true; a = 0;
+        }
         var fa = v2KeyForm(); if (!fa) { why = "the key form was not found"; break; }
         if (fa.input.value !== key) { d.setReactInput(fa.input, k.name); await d.waitFor(function () { var x = v2KeyForm(); return x && x.input.value === key; }, 150, 20); }
         // Type and Required keep the previous Add's values: set BOTH every time.
@@ -1589,6 +1594,11 @@
         await d.v2SetSwitch(fr.req, wantReq);
         var fr2 = v2KeyForm();
         if (!fr2 || !fr2.req || (fr2.req.getAttribute("aria-checked") === "true") !== wantReq) { why = "the Required switch did not take"; continue; }
+        // a late redraw may have emptied the name meanwhile: never press Add on a blank one
+        if (fr2.input.value !== key) {
+          d.setReactInput(fr2.input, k.name);
+          if (!(await d.waitFor(function () { var x = v2KeyForm(); return x && x.input.value === key; }, 300, 20))) { why = "the name did not take"; continue; }
+        }
         await pressAdd(function () { var x = v2KeyForm(); return x && x.add; }, function () {
           var x = v2KeyForm(); return !!readV2AnalysisKeys()[key] || !!(x && x.flagged) || !!(x && !x.input.value);
         });
@@ -1612,10 +1622,24 @@
         why = "Add did not take";
       }
       if (why) failed.push(k.name + (key !== k.name ? " (as " + key + ")" : "") + " — " + why);
+      // the page empties the add row after an Add: let it, so a late clear can't wipe the next name
+      if (!why && slowClears < 2) slowClears = (await d.waitFor(function () { var x = v2KeyForm(); return !x || !x.input.value; }, 400, 20)) ? 0 : slowClears + 1;
       await sleep(0);   // let the page breathe between keys (was 120 ms)
     }
 
     if (d.isAuthRedirect()) return authStop("analysis");
+    // analysis.noSaveOnFail (the keys-only Import, v6): the page already had
+    // the person's own unsaved edits and a key failed — the keys that went in stay
+    // on the page and Save is left to the person.
+    if (analysis.noSaveOnFail && failed.length) {
+      if (renamed.length) notes.push("Analysis key names are lower case on this dashboard: " +
+        renamed.map(function (r) { return r.from + " → " + r.to; }).join(", ") + ".");
+      var nowKeys = readV2AnalysisKeys();
+      added = added.filter(function (x) { if (nowKeys[x]) return true; failed.push(x + " — no longer on the page"); return false; });
+      return withWarnings({ section: "analysis", ok: !failed.length, saved: "left", wrong: [], count: keys.length,
+        created: 0, createdNames: [], pendingNames: added.slice(), alreadyPresent: alreadyPresent, requiredChanged: [], renamed: renamed, leftovers: [],
+        notes: notes, failedItems: failed }, warnings);
+    }
     // The model couldn't be put back: saving would store a provider without
     // its model. Throw away this section's changes instead (all this run's).
     var sv = (modelPair && modelPair.abandon && (await v2Discard()))
@@ -5687,6 +5711,11 @@
     _read: { variableNames: readDash2VariableNames, variableTypes: readDash2VariableTypes, analysisKeyTypes: readDash2AnalysisKeyTypes,
       v2Variables: readV2Variables, v2AnalysisKeys: readV2AnalysisKeys, v2PromptEditors: v2PromptEditors },
     gotoTab: gotoTab,
+    // gotoTab for the keys-only Import: never waits for the tab to be in front (v6.1)
+    gotoTabHidden: async function (label, opts) {
+      var was = keepGoingHidden; keepGoingHidden = true;
+      try { return await gotoTab(label, opts); } finally { keepGoingHidden = was; }
+    },
     onPause: null,           // set by the panel: fn(true|false) while the tab is hidden
     _untilVisible: untilVisible
   };

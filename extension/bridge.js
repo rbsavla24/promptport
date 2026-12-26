@@ -17,8 +17,8 @@
   "use strict";
   if (window.__ppBridge) return;
   var NS = "PROMPTPORT_BRIDGE";
-  var FROM_PAGE = { "assistant-data": 1, "captures": 1 };     // interceptor → extension
-  var TO_PAGE = { "request-latest": 1, "tool-fix": 1 };       // extension → interceptor
+  var FROM_PAGE = { "assistant-data": 1, "captures": 1, "call-record": 1 };     // interceptor → extension
+  var TO_PAGE = { "request-latest": 1, "tool-fix": 1, "call-record-request": 1, "frames": 1 };       // extension → interceptor
   // Saved now (the isolated world's own built-ins, untouchable by the page).
   var CE = window.CustomEvent;
   var dispatch = EventTarget.prototype.dispatchEvent;
@@ -77,10 +77,11 @@
     }
   } catch (e) { el = null; }
   // Messages that arrive before content.js is ready are queued (bounded).
-  var queue = [], handler = null;
+  var queue = [], handler = null, callHandler = null;   // callHandler: call-analysis.js, only while it asks
   if (el) listen.call(el, "pp-to-ext", function (ev) {
     var m = ev.detail;
     if (!validFromPage(m)) return;
+    if (m.type === "call-record") { if (callHandler) { try { callHandler(m); } catch (e) {} } return; }
     if (handler) { try { handler(m); } catch (e) {} }
     else { queue.push(m); if (queue.length > 20) queue.shift(); }
   });
@@ -90,6 +91,7 @@
       if (!el || !validToPage(msg)) return false;
       try { dispatch.call(el, new CE("pp-to-page", { detail: msg })); return true; } catch (e) { return false; }
     },
+    onCallRecord: function (fn) { callHandler = typeof fn === "function" ? fn : null; },
     listen: function (fn) {
       handler = fn;
       var q = queue; queue = [];

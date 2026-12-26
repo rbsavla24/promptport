@@ -1,4 +1,4 @@
-/* popup.js — toolbar popup: the main switch and one switch per tool (v5.9.6). */
+/* popup.js — toolbar popup: the main switch and one switch per tool (v6.1). */
 (function () {
   "use strict";
   var S = window.PPSettings;

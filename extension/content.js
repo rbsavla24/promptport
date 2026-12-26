@@ -699,6 +699,7 @@
     var hidden = false;
     try { hidden = document.visibilityState === "hidden"; } catch (e) {}
     if (!hidden || ms > 5000 || typeof MessageChannel !== "function") return new Promise(function (r) { setTimeout(r, ms); });
+    if (typeof window.PPHiddenSleep === "function") return window.PPHiddenSleep(ms);   // v6.1: timed by the background worker
     return new Promise(function (r) {
       var end = Date.now() + ms, ch = new MessageChannel();
       ch.port1.onmessage = function () {
@@ -5462,7 +5463,7 @@
 
   // Open a file picker that accepts BOTH .zip and .md, routing by extension.
   function openAnyImportPicker() {
-    pickFile(".zip,.md,.markdown,.txt,.csv,application/zip,text/markdown,text/plain,text/csv", handleImportFile);
+    pickFile(".zip,.md,.markdown,.txt,.csv,.json,application/zip,text/markdown,text/plain,text/csv,application/json", handleImportFile);
   }
 
   // Import tab home: ONE affordance — a click-or-drop zone for .zip or .md.
@@ -5539,7 +5540,7 @@
 
   // Route a dropped/picked file by extension, reusing the existing pipelines.
   var MAX_IMPORT_BYTES = 20 * 1024 * 1024;
-  var WRONG_FILE_TYPE = "That isn't a .zip, .md or .csv file — choose a PromptPort export, a Markdown file, or a post-call analysis keys CSV.";
+  var WRONG_FILE_TYPE = "That isn't a .zip, .md, .csv or .json file — choose a PromptPort export, a Markdown file, or a post-call analysis keys file.";
   // What the user sees when reading a file failed. Our own readers throw plain,
   // complete sentences ("The zip looks damaged …") — those are shown; anything
   // else (a script error) stays in the console and gets a friendly line.
@@ -5591,17 +5592,18 @@
     }
     var name = (file.name || "").toLowerCase();
     // POC: keys files go through the Output fields buttons (template-keys.js).
-    if (isPoc() && /\.csv$/.test(name)) {
+    if (isPoc() && /\.(csv|json)$/.test(name)) {
       unlock();
       renderImportPlan({ error: "On this page, post-call analysis keys are imported with Import keys under Post-call analysis → Output fields." }, null);
       return;
     }
-    if (/\.csv$/.test(name) && !ppOn("keys")) { unlock(); renderImportPlan({ error: ppOffText("Post Call Analysis") }, null); return; }
-    if (/\.csv$/.test(name)) {
-      // a CSV here can only be a post-call analysis keys file (Download Sample's format)
-      akReadCsvFile(file).then(function (ak) {
+    if (/\.(csv|json)$/.test(name) && !ppOn("keys")) { unlock(); renderImportPlan({ error: ppOffText("Post Call Analysis") }, null); return; }
+    if (/\.(csv|json)$/.test(name)) {
+      // a CSV or JSON here can only be a post-call analysis keys file
+      var isCsv = /\.csv$/.test(name);
+      (isCsv ? akReadCsvFile(file) : akReadTextFile(file)).then(function (ak) {
         unlock();
-        if (ak.notKeys) { renderImportPlan({ error: AK_CSV_NOT_KEYS }, null); return; }
+        if (ak.notKeys) { renderImportPlan({ error: isCsv ? AK_CSV_NOT_KEYS : "That .json isn't a post-call analysis keys file — use the .json or .zip from Export keys." }, null); return; }
         if (ak.error) { renderImportPlan({ error: ak.error }, null); return; }
         if (!ak.keys.length) { renderImportPlan({ error: "The file lists no post-call analysis keys." }, null); return; }
         akRunImport(ak);
@@ -5669,6 +5671,15 @@
         txt = String(txt == null ? "" : txt).replace(/^\uFEFF/, "");
         if (!txt || !txt.trim()) { unlock(); renderImportPlan({ error: "That file was empty." }, null); return; }
         if (looksBinary(txt)) { unlock(); renderImportPlan({ error: WRONG_FILE_TYPE }, null); return; }
+        // an exported keys file saved as .md / .txt: keys, not a prompt
+        var akT = keysJsonIn(txt) ? akParseText(txt) : null;
+        if (akT && !akT.notKeys) {
+          unlock();
+          if (isPoc()) { renderImportPlan({ error: "On this page, post-call analysis keys are imported with Import keys under Post-call analysis → Output fields." }, null); return; }
+          if (!ppOn("keys")) { renderImportPlan({ error: ppOffText("Post Call Analysis") }, null); return; }
+          if (akT.error || !akT.keys || !akT.keys.length) { renderImportPlan({ error: akT.error || "The file lists no post-call analysis keys." }, null); return; }
+          akRunImport(akT); return;
+        }
         if (!ppOn("prompt")) { unlock(); renderImportPlan({ error: ppOffText("Main Prompt") }, null); return; }
         return Promise.resolve(beginImport(sourceFromMd(txt, file.name))).then(unlock, unlock);
       }).catch(function () { unlock(); renderImportPlan({ error: "Couldn't read the file." }, null); });
@@ -8489,6 +8500,54 @@
     if (!parsed.error) parsed.fromCsv = true;
     return parsed;
   }
+  // The keys-file JSON inside a text, or "" (v6.1). It must be what the file is
+  // about: outside it only short headings, code fences and one short line may
+  // stand — a prompt that quotes a keys file is never taken for one. A JSON that
+  // never closes (damaged file) is returned to its end, for the "damaged" message.
+  function keysJsonIn(text) {
+    var a = text.search(/\{\s*"format"\s*:\s*"promptport\/post-call-analysis-keys"/);
+    if (a === -1 && text.indexOf('"' + AK_MARK + '"') !== -1) a = text.search(/^\s*\{/);
+    if (a === -1) return "";
+    a = text.indexOf("{", a);
+    var depth = 0, str = false, end = text.length;
+    for (var i = a; i < text.length; i++) {
+      var c = text[i];
+      if (str) { if (c === "\\") i++; else if (c === '"') str = false; }
+      else if (c === '"') str = true;
+      else if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) { end = i + 1; break; }
+    }
+    var rest = (text.slice(0, a) + "\n" + text.slice(end)).replace(/^[ \t]*(#{1,6}[ \t].{0,80}|```.*)$/gm, "").trim();
+    return rest.length > 80 || (rest && /\n/.test(rest)) ? "" : text.slice(a, end);
+  }
+  // A keys file on its own (v6.1): the post-call-analysis-keys.json from inside the
+  // Export keys ZIP, the same text saved as .md / .txt, or a Markdown table with
+  // name and type columns. { notKeys: true } when it is none of these.
+  function akParseText(text) {
+    text = String(text == null ? "" : text).replace(/^\uFEFF/, "");
+    var js = keysJsonIn(text);
+    if (js) { var p = akParse(js); return p.notOurs ? { notKeys: true } : p; }
+    if (/\{\s*"format"\s*:/.test(text)) return { notKeys: true };
+    // a table counts only when it is all the file holds (headings aside): a prompt
+    // that happens to list its variables in a table is never taken for keys
+    var rows = [], lines = text.split(/\r?\n/).filter(function (l) { return l.trim() && !/^\s*#{1,6}\s/.test(l); });
+    if (lines.some(function (l) { return !/^\s*\|/.test(l); })) return { notKeys: true };
+    // exactly one table: a second one's header row would become a key
+    if (lines.filter(function (l) { return /^[\s|:-]+$/.test(l) && /-/.test(l) && !/\|\s*[-\u2013\u2014]\s*\|/.test(l); }).length > 1) return { error: "That file holds more than one table — keep one table with name and type columns." };
+    lines.forEach(function (l) {
+      var cells = l.trim().replace(/^\|/, "").replace(/([^\\])\|$/, "$1").split(/(?<!\\)\|/).map(function (c) {
+        return c.trim().replace(/^`(.*)`$/, "$1").replace(/\\([|_*\[\]])/g, "$1");
+      });
+      if (cells.every(function (c) { return /^:?-+:?$/.test(c); })) return;
+      rows.push(cells.map(function (c) { return /^[-\u2013\u2014]$/.test(c) ? "" : c; }));   // a lone dash = nothing
+    });
+    if (rows.length < 2) return { notKeys: true };
+    var t = akParseCsv(rows.map(function (r) { return r.map(function (c) { return '"' + c.replace(/"/g, '""') + '"'; }).join(","); }).join("\n"));
+    if (!t.error && !t.notKeys) { t.fromCsv = false; t.source = ""; t.fromTable = true; }
+    return t;
+  }
+  async function akReadTextFile(file) { var t = decodeImportBytes(new Uint8Array(await file.arrayBuffer())); return /^PK[\u0003\u0005]/.test(t) || looksBinary(t) ? { notKeys: true } : akParseText(t); }
+  var AK_TEXT_NOT_KEYS = "That file has no post-call analysis keys — use the .json or .zip from Export keys, a .csv like Download Sample, or a .md that holds only a table with name and type columns.";
   async function akReadCsvFile(file) {
     var u8 = new Uint8Array(await file.arrayBuffer());
     return akParseCsv(decodeImportBytes(u8));
@@ -8531,6 +8590,19 @@
     d.clickEl(item);
     return !!(await d.waitFor(akRinggBox, 8000, 200));
   }
+  // Wait for the page without a fixed delay (v6.1): Ringg redraws in a few ms, so
+  // look after each of its turns first, then every 15 ms.
+  function akTurn() {
+    return new Promise(function (r) { var c = new MessageChannel(); c.port1.onmessage = function () { c.port1.close(); r(); }; c.port2.postMessage(0); });
+  }
+  async function akSoon(test, ms) {
+    var end = Date.now() + ms, n = 0;
+    for (;;) {
+      try { if (test()) return true; } catch (e) {}
+      if (Date.now() >= end) return false;
+      if (n++ < 10) await akTurn(); else await akD().sleep(15);
+    }
+  }
   async function akRinggSetType(f, want) {
     var d = akD();
     if (f.select && f.select.value !== want.value) {
@@ -8540,11 +8612,11 @@
         f.select.dispatchEvent(new Event("input", { bubbles: true }));
         f.select.dispatchEvent(new Event("change", { bubbles: true }));
       } catch (e) {}
-      // poll for the page to take it (was a fixed 150 ms)
-      await d.waitFor(function () {
+      await akTurn();
+      await akSoon(function () {
         var t = akRinggAddRow(akRinggBox() && akRinggBox().box);
         return t && (t.trigger ? akNorm(t.trigger.textContent) === want.label : (t.select && t.select.value === want.value));
-      }, 150, 20);
+      }, 300);
     }
     var tr = akRinggAddRow(akRinggBox() && akRinggBox().box);
     if (tr && tr.trigger && akNorm(tr.trigger.textContent) === want.label) return true;
@@ -8565,9 +8637,9 @@
     return false;
   }
   // Ringg's analysis Save stores the whole card (prompt + every key + defaults),
-  // so an import must never start on top of unsaved edits: the page must match
-  // the server's copy (the captured assistant). Anything else — or no copy to
-  // compare with — stops the import before it writes.
+  // so an import has to know whether the page matches the server's copy (the
+  // captured assistant). Anything else — or no copy to compare with — counts as
+  // unsaved edits: Save is then pressed only if every key went in.
   // The card as it is on the page now (prompt + every key, type and default),
   // as one string — to compare with what Ringg last confirmed as saved.
   function akRinggSnap() {
@@ -8627,13 +8699,24 @@
       out.saved = "blocked"; return out;
     }
     var dirty = akRinggUnsaved();
-    if (dirty) {
-      out.failed.push("Nothing was imported: " + dirty + ". Save or undo them on the page first (Import presses Save, which would store them too).");
-      out.saved = "blocked"; return out;
-    }
+    // v6: unsaved edits on the card (keys removed or changed, not saved) are
+    // stored too: Ringg's Save stores the whole card. Not pressed over them when a
+    // key failed — after Remove all that would store a list with keys missing.
     var before = akRinggRead() || [];
     var have = Object.create(null); before.forEach(function (k) { have[k.name.toLowerCase()] = k; });
-    var typeNotes = [];
+    var typeNotes = [], defNotes = [], slowClears = 0, botPath = location.pathname;
+    // no pause before Add on a page that takes typed values at once; the first key
+    // that shows otherwise is done once more, with a pause from then on (v6.1)
+    var settle = 0, again = Object.create(null);
+    // take a key this import just added back off the page (never saved)
+    var takeOff = async function (row, isK) {
+      var rm = [].slice.call(akRinggBox() ? akRinggBox().box.querySelectorAll('button[aria-label^="Remove "]') : []).filter(function (b) {
+        return akNorm(b.getAttribute("aria-label").replace(/^Remove\s+/, "")).toLowerCase() === row.name.toLowerCase();
+      })[0];
+      if (!rm) return false;
+      d.clickEl(rm);
+      return !!(await d.waitFor(function () { return !(akRinggRead() || []).some(isK); }, 2000, 120));
+    };
     keys = akGroupByType(keys, function (k) { return akTypeForRingg(k.type, src).label; });
     for (var i = 0; i < keys.length; i++) {
       var k = keys[i];
@@ -8645,39 +8728,76 @@
       var want = akTypeForRingg(k.type, src);
       if (want.note) typeNotes.push(k.name + ": " + want.note);
       var rb = akRinggBox(), f = rb && akRinggAddRow(rb.box);
-      if (!rb) { out.stopped = true; break; }   // the section closed (navigation): stop, report what happened
+      if (!rb || location.pathname !== botPath) { out.stopped = true; break; }   // the section closed or another bot was opened (navigation): stop, report what happened
       if (!f || !f.add) { out.failed.push(k.name + " — the add-key form was not found"); continue; }
+      // what the add row holds now, read fresh (Ringg may redraw it)
+      var nowRow = function () { var x = akRinggBox(); return x && akRinggAddRow(x.box); };
+      var nameIn = function () { var x = nowRow(); return !!x && x.name.value.toLowerCase() === k.name.toLowerCase(); };
       d.setReactInput(f.name, k.name);
-      await d.sleep(30);
-      await d.waitFor(function () { return f.name.value === k.name; }, 90, 20);
+      await akTurn();   // Ringg takes the value (or puts the old one back) in this turn
+      if (!(await akSoon(nameIn, 200))) { f = nowRow() || f; d.setReactInput(f.name, k.name); await d.sleep(80); }
       if (!(await akRinggSetType(f, want))) { out.failed.push(k.name + " — type " + want.label + " could not be chosen"); d.setReactInput(f.name, ""); continue; }
       rb = akRinggBox(); if (!rb) { out.stopped = true; break; }
       f = akRinggAddRow(rb.box);
       if (!f || !f.add) { out.failed.push(k.name + " — the add-key form was not found"); continue; }
       // always set the default box (empty when the key has none): a value left
       // from an earlier key must never be added to this one
-      if (f.def) { var dWant = k.default || ""; d.setReactInput(f.def, dWant); await d.sleep(20); await d.waitFor(function () { var x = akRinggAddRow(akRinggBox() && akRinggBox().box); return x && x.def && x.def.value === dWant; }, 80, 20); }
+      var dWant = k.default || "", hasDef = !!f.def;
+      var sameDef = function (v) { return akNorm(v) === akNorm(dWant) || (akNorm(v) !== "" && akNorm(dWant) !== "" && Number(v) === Number(dWant)); };
+      if (hasDef) {
+        var defIn = function () { var x = nowRow(); return !!x && !!x.def && sameDef(x.def.value); };
+        d.setReactInput(f.def, dWant); await akTurn();
+        if (!(await akSoon(defIn, 200))) { f = nowRow() || f; if (f.def) d.setReactInput(f.def, dWant); await d.sleep(80); }
+        // the box doesn't take this value: empty is allowed (and reported below),
+        // another key's leftover value never is
+        if (!defIn()) {
+          f = nowRow() || f; if (f.def) d.setReactInput(f.def, ""); await d.sleep(80);
+          var xd = nowRow();
+          if (xd && xd.def && xd.def.value !== "") { out.failed.push(k.name + " — its default value could not be set"); d.setReactInput(xd.name, ""); await akTurn(); continue; }
+        }
+      }
+      f = nowRow() || f;
+      if (!nameIn()) { d.setReactInput((nowRow() || f).name, k.name); await d.sleep(80); f = nowRow() || f; }   // a late redraw emptied it: once more
+      if (!nameIn() && !again["name " + k.name]) { again["name " + k.name] = 1; await d.sleep(300); i--; continue; }   // wiped by a slow redraw: once more
+      if (!nameIn()) { out.failed.push(k.name + " — the add-key form did not take the name"); d.setReactInput(f.name, ""); await akTurn(); continue; }
+      await akSoon(function () { var x = nowRow(); return x && x.add && !x.add.disabled; }, 1000);
+      if (settle) await d.sleep(settle);
+      f = nowRow() || f;
+      var defShown = hasDef && !!f.def && sameDef(f.def.value);
+      if (!nameIn() && !again["name " + k.name]) { again["name " + k.name] = 1; await d.sleep(300); i--; continue; }   // wiped by a slow redraw: once more
+      if (!nameIn()) { out.failed.push(k.name + " — the add-key form did not take the name"); d.setReactInput(f.name, ""); await akTurn(); continue; }
       d.clickEl(f.add);
       var isK = function (x) { return x.name.toLowerCase() === k.name.toLowerCase(); };
-      var ok = await d.waitFor(function () { return (akRinggRead() || []).some(isK); }, 3000, 40);
+      var ok = await akSoon(function () { return (akRinggRead() || []).some(isK); }, 3000);
       if (!ok) ok = await d.waitFor(function () { return (akRinggRead() || []).some(isK); }, 2000, 250);   // a late render
+      if (!ok && settle < 150) { settle = 150; again[k.name] = 1; i--; continue; }
       if (!ok) { out.failed.push(k.name + " — Add did not take"); continue; }
       var row = (akRinggRead() || []).filter(isK)[0];
+      // the box showed the right default but the key got another one: added too early
+      if (row && row.type === want.label && defShown && !sameDef(row.default) && !again[k.name] && settle < 150) {
+        settle = 150; again[k.name] = 1;
+        if (await takeOff(row, isK)) { i--; continue; }
+      }
+      if (row && row.type === want.label && hasDef && !sameDef(row.default)) defNotes.push(k.name + " (shows \"" + row.default + "\", file says \"" + dWant + "\")");
+      if (row && row.type !== want.label && !again[k.name] && settle < 150) {
+        settle = 150; again[k.name] = 1;
+        if (await takeOff(row, isK)) { i--; continue; }
+      }
       if (row && row.type !== want.label) {
         // wrong type: take it back off the page (never saved), report it
-        var rm = [].slice.call(akRinggBox() ? akRinggBox().box.querySelectorAll('button[aria-label^="Remove "]') : []).filter(function (b) {
-          return akNorm(b.getAttribute("aria-label").replace(/^Remove\s+/, "")).toLowerCase() === row.name.toLowerCase();
-        })[0];
-        var gone = false;
-        if (rm) { d.clickEl(rm); gone = !!(await d.waitFor(function () { return !(akRinggRead() || []).some(isK); }, 2000, 120)); }
+        var gone = await takeOff(row, isK);
         if (!gone) out.wrongLeft = (out.wrongLeft || []).concat(row.name);   // never pressed Save over it
         out.failed.push(k.name + " — Ringg added it as " + row.type + " instead of " + want.label + (gone ? "; taken back off the page" : "; it is still on the page"));
         continue;
       }
       out.added.push(k.name);
       have[k.name.toLowerCase()] = row || k;
-      await d.sleep(0);
+      // Ringg empties the add row after an Add: let it, so a late clear can't wipe
+      // the next key's values (not waited for again if this page never does it)
+      if (slowClears < 2) slowClears = await akSoon(function () { var x = nowRow(); return !!x && !x.name.value && (!x.def || !x.def.value); }, 400) ? 0 : slowClears + 1;
+      await akTurn();
     }
+    if (location.pathname !== botPath) out.stopped = true;   // never press Save on another bot
     if (out.stopped) {
       out.failed.push("The import stopped: Advanced Analysis closed while it ran." + (out.added.length ? " Added on the page, NOT saved: " + out.added.join(", ") + " — go back and press Save to keep them, or reload to drop them." : ""));
       out.saved = out.added.length ? "failed" : "nothing";
@@ -8685,6 +8805,7 @@
       return out;
     }
     if (typeNotes.length) out.notes.push("Type changed to fit Ringg: " + typeNotes.join("; ") + ".");
+    if (defNotes.length) out.notes.push("Default value differs on the page — check: " + defNotes.join("; ") + ".");
     if (!out.added.length) { out.saved = "nothing"; return out; }
     if (!akRinggBox()) { out.saved = "failed"; out.saveText = "Advanced Analysis closed before Save — go back and press Save to keep the added keys"; return out; }
     // a wrong-typed key could not be taken back off the page: Save would store it — don't
@@ -8693,6 +8814,8 @@
       out.saveText = "NOT saved, because " + out.wrongLeft.join(", ") + " has the wrong type and is still on the page. Remove it, then press Save to keep the other added keys — or reload to drop everything";
       return out;
     }
+    if (dirty && out.failed.length) { out.saved = "left"; return out; }
+    out.withEdits = !!dirty;
     var sb = akRinggSave(akRinggBox().box);
     if (!sb) { out.saved = "failed"; out.saveText = "the Save button was not found — press Save on the page"; return out; }
     var snap = d.toastSnapshot();
@@ -8725,18 +8848,21 @@
     var MPI = window.MagicPortImport, d = akD();
     if (!MPI || !MPI._sections || !MPI._sections.analysis) { out.failed.push("The Rezolv writer isn't available on this page."); return out; }
     // the unsaved-edits check below needs the new layout's Save bar; on the older
-    // layout an import could store the user's own unsaved analysis edits — refuse
+    // layout the import's Save could store the user's own unsaved analysis edits — refuse
     if (!d2NewUi()) {
       out.failed.push("Nothing was imported: post-call analysis keys import works on Rezolv's new layout only.");
       out.saved = "blocked"; return out;
     }
-    // The page-wide Save stores EVERY unsaved change on the bot: never start on
-    // top of the user's own unsaved edits (any section).
-    if (d && d.v2SaveBar && d.v2SaveBar()) {
-      out.failed.push("Nothing was imported: this bot has unsaved changes. Save or discard them first (Import presses Save, which would store them too).");
+    // A Save still running redraws the list when it ends: wait for it first.
+    if (d.v2SaveBar() && d.saveInFlight() && !(await d.waitFor(function () { return !d.saveInFlight(); }, 15000, 200))) {
+      out.failed.push("Nothing was imported: the page is still saving. Wait for it to finish, then import again.");
       out.saved = "blocked"; return out;
     }
-    if (MPI.gotoTab) { try { await MPI.gotoTab("Post-call analysis", { budgetMs: 8000 }); } catch (e) {} }
+    // The page-wide Save stores EVERY unsaved change on the bot. v6: it is
+    // pressed on top of the person's own unsaved edits too, but not when a key
+    // failed — after Remove all that would store a list with keys missing.
+    var dirty = !!d.v2SaveBar();
+    if (MPI.gotoTabHidden) { try { await MPI.gotoTabHidden("Post-call analysis", { budgetMs: 8000 }); } catch (e) {} }
     var row0 = akRezolvAddRow(), kin = row0 && row0.querySelector("input");
     if (kin && kin.value) {
       out.failed.push("Nothing was imported: the Key name box already has text in it. Add or clear it first, then import again.");
@@ -8761,7 +8887,7 @@
     if (defs.length) out.notes.push("Default values can't be set on Rezolv — not carried: " + defs.join(", ") + ".");
     if (!add.length) { out.saved = "nothing"; return out; }
     add = akGroupByType(add, function (x) { return x.type; });
-    var r = await MPI._sections.analysis({ prompt: "", keys: add, addOnly: true }, {});
+    var r = await MPI._sections.analysis({ prompt: "", keys: add, addOnly: true, noSaveOnFail: dirty }, {});
     r = r || {};
     out.added = (r.createdNames || []).slice();
     (r.pendingNames || []).forEach(function (n) { if (out.added.indexOf(n) === -1) out.added.push(n); });   // added on the page, Save didn't go through
@@ -8769,6 +8895,7 @@
     (r.notes || []).forEach(function (x) { out.notes.push(x); });
     (r.warnings || []).forEach(function (x) { out.notes.push(x); });
     out.saved = r.saved || (r.ok ? "saved" : "failed");
+    out.withEdits = dirty;
     if (r.reason) out.saveText = r.reason;
     // v5.9.6: the step stopped before any key (the section didn't open, the page
     // went to sign-in …): it returns a reason but no failed items. Say so — it
@@ -8779,6 +8906,18 @@
         : String(r.reason || "the page didn't take the keys").replace(/[.\s]+$/, "") + ". Reload the page, then import again."));
     }
     return out;
+  }
+
+  // While an import runs, a hidden tab's page still gets its animation frames
+  // (menus open on them): one beat to interceptor.js after every wait.
+  var _akBeat = null, _akVis = null;
+  function akFrames(on) {
+    var send = function (v) { try { window.__ppBridge && window.__ppBridge.send({ __ns: NS, type: "frames", on: v }); } catch (e) {} };
+    if (window.PPHiddenSleep) window.PPHiddenSleep.beat = on ? function () { send(true); } : null;
+    clearInterval(_akBeat); document.removeEventListener("visibilitychange", _akVis);
+    _akVis = function () { send(true); };
+    if (on) { _akBeat = setInterval(_akVis, 10000); document.addEventListener("visibilitychange", _akVis); }
+    send(on);
   }
 
   // ---- run an import + show the result in the panel ---------------------------
@@ -8793,10 +8932,11 @@
     _akBusy = true;
     var out;
     try {
+      akFrames(true);
       out = akPlatform() === "rezolv" ? await akRezolvImport(parsed.keys, parsed.source) : await akRinggImport(parsed.keys, parsed.source);
     } catch (e) {
       out = { added: [], present: [], failed: ["The import stopped: " + (e && e.message ? e.message : "unexpected error")], notes: [], saved: "failed" };
-    } finally { _akBusy = false; if (typeof ppUnlock === "function") ppUnlock("import"); }
+    } finally { akFrames(false); _akBusy = false; if (typeof ppUnlock === "function") ppUnlock("import"); }
     if (parsed.bad) out.notes.push(parsed.bad + " entr" + (parsed.bad === 1 ? "y" : "ies") + " in the file had no usable name — skipped.");
     if (parsed.long) out.notes.push(parsed.long + " name" + (parsed.long === 1 ? " is" : "s are") + " longer than 100 characters — skipped.");
     if (parsed.dups && parsed.dups.length) out.notes.push("Listed twice in the file (only the first was used): " + parsed.dups.join(", ") + ".");
@@ -8805,20 +8945,22 @@
   function akShowResults(out, parsed) {
     try { ensureUI(); ppShowHost(true); } catch (e) {}
     freshPanel("Import results");
-    var bad = out.failed.length, savedOk = out.saved === "saved" || out.saved === "nothing";
+    var bad = out.failed.length, left = out.saved === "left", savedOk = out.saved === "saved" || out.saved === "nothing" || left;
     var head = el("div", "rs-donehead");
     head.innerHTML = (bad && !out.added.length) || !savedOk ? IC.err.replace(/width="24" height="24"/, 'width="42" height="42" class="rs-shake"') : IC.done;
     var ht = el("div");
     ht.appendChild(el("div", "rs-donehead-t", out.added.length
-      ? (out.saved === "saved" ? "Post-call analysis keys saved" : "Keys added — save not confirmed")
+      ? (out.saved === "saved" ? "Post-call analysis keys saved" : left ? out.added.length + " key" + (out.added.length === 1 ? "" : "s") + " added — not saved yet" : "Keys added — save not confirmed")
       : (bad || !savedOk ? "No keys were added" : "Nothing to add — the bot already has every key")));
     ht.appendChild(el("div", "rs-donehead-s", out.added.length
-      ? (out.saved === "saved" ? out.added.length + " added and saved. Keys already on the bot were left as they were."
+      ? (out.saved === "saved" ? out.added.length + " added and saved. Keys already on the bot were left as they were." + (out.withEdits ? " The other unsaved changes on the page were saved too." : "")
+        : left ? "Some keys couldn't be added and the page already had unsaved changes, so PromptPort didn't press Save. Add the missing keys, then press Save on the page."
         : "Check the page and press Save if it still shows unsaved changes." + (out.saveText ? " (" + out.saveText + ")" : ""))
       : "Keys already on the bot were left as they were."));
     head.appendChild(ht);
     panel.appendChild(head);
     if (parsed && parsed.fromCsv) panel.appendChild(el("div", "rs-note", "From: a CSV file"));
+    else if (parsed && parsed.fromTable) panel.appendChild(el("div", "rs-note", "From: a Markdown table"));
     else if (parsed && (parsed.source || parsed.bot)) panel.appendChild(el("div", "rs-note", "From: " + (parsed.bot || "a bot") + (AK_SOURCES[parsed.source] ? " (" + AK_SOURCES[parsed.source] + ")" : "")));
     out.added.forEach(function (n) { panel.appendChild(lineRow("✓", null, n, out.saved === "saved" ? "added" : "added, not saved")); });
     out.present.forEach(function (n) { panel.appendChild(lineRow("=", null, n, "already on the bot")); });
@@ -8833,7 +8975,7 @@
   var _akPickInput = null;   // held, so the picker's change event can't be lost to garbage collection
   function akPick(cb) {
     var inp = _akPickInput = document.createElement("input");
-    inp.type = "file"; inp.accept = ".zip,.csv,application/zip,text/csv";
+    inp.type = "file"; inp.accept = ".zip,.json,.md,.csv,.txt,application/zip,application/json,text/markdown,text/csv,text/plain";
     inp.addEventListener("change", function () {
       var f = inp.files && inp.files[0]; _akPickInput = null;
       if (f) Promise.resolve().then(function () { return cb(f); }).catch(function () { toast("Couldn't read the file.", null, "info"); });
@@ -8850,7 +8992,10 @@
     } else if (/\.zip$/i.test(file.name || "")) {
       parsed = await akPeekZip(await file.arrayBuffer());
       if (!parsed) { toast("That ZIP has no post-call analysis keys file — use one made by Export keys.", null, "info"); return; }
-    } else { toast("Choose a .csv (like Download Sample) or the .zip that Export keys downloaded.", null, "info"); return; }
+    } else if (/\.(json|md|markdown|txt)$/i.test(file.name || "")) {
+      parsed = await akReadTextFile(file);
+      if (parsed.notKeys) { toast(AK_TEXT_NOT_KEYS, null, "info"); return; }
+    } else { toast("Choose the .zip or .json from Export keys, a .md, or a .csv (like Download Sample).", null, "info"); return; }
     if (parsed.error) { toast(parsed.error, null, "info"); return; }
     if (!parsed.keys.length) { toast("The file lists no keys.", null, "info"); return; }
     await akRunImport(parsed);
@@ -8932,7 +9077,7 @@
   // Save keeps it, Discard / reload brings the keys back. Always downloads the
   // Export keys ZIP first as a backup (if that can't be built, nothing is
   // removed). Two-step: "Remove all" → "Yes, remove N keys" / "Cancel" (5 s).
-  // Same guards as Import: never on top of unsaved edits.
+  // Never presses Save, so it may run on top of unsaved edits (v5.9.9).
   var AK_BIN = '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>';
   // The page's own "danger" red, read off a throw-away probe with its class.
   function akDangerColor() {
@@ -8959,9 +9104,13 @@
     if (typeof ppLock === "function" && !ppLock("import")) { toast(BUSY_MSG, null, "info"); return; }
     _akBusy = true;
     try {
-      // 1. guards: never remove on top of unsaved edits (Save would mix them in)
-      if (akPlatform() === "rezolv") { if (d.v2SaveBar && d.v2SaveBar()) out.blocked = "this bot has unsaved changes"; }
-      else { var dirty = akRinggUnsaved(); if (dirty) out.blocked = dirty; }
+      // 1. unsaved edits are fine (nothing is saved here; the backup below holds
+      // the keys as they are on the page). Only a Save still running is waited
+      // for: it redraws the list when it ends.
+      if (akPlatform() === "rezolv") {
+        if (d.v2SaveBar() && d.saveInFlight() && !(await d.waitFor(function () { return !d.saveInFlight(); }, 15000, 200))) out.blocked = "the page is still saving. Wait for it to finish, then try again";
+        else out.dirty = !!d.v2SaveBar();
+      } else out.dirty = !!akRinggUnsaved();
       var keys = akRead() || [];
       if (!out.blocked && !keys.length) out.blocked = "there are no post-call analysis keys to remove";
       if (out.blocked) { akShowRemoveResults(out); return; }
@@ -8997,10 +9146,12 @@
     var ht = el("div");
     ht.appendChild(el("div", "rs-donehead-t", out.blocked ? "Nothing was removed" : out.removed.length ? out.removed.length + " post-call analysis key" + (out.removed.length === 1 ? "" : "s") + " removed on the page" : "No keys were removed"));
     ht.appendChild(el("div", "rs-donehead-s", out.blocked ? "Stopped: " + out.blocked + "." :
-      "Not saved yet — press Save on the page to keep this, or Discard / reload the page to bring the keys back."));
+      out.dirty ? "Not saved yet — press Save on the page to keep this. The page already had unsaved changes: Discard or a reload brings back the last saved keys and drops those changes too."
+      : "Not saved yet — press Save on the page to keep this, or Discard / reload the page to bring the keys back."));
     head.appendChild(ht);
     panel.appendChild(head);
-    if (out.backup) panel.appendChild(lineRow("✓", null, "Backup downloaded first", null, out.backup + " — to undo now, Discard or reload the page (nothing is saved). After a Save, Import keys with this file adds them back."));
+    if (out.backup) panel.appendChild(lineRow("✓", null, "Backup downloaded first", null, out.backup + (out.dirty ? " — the keys as they were on the page, with your unsaved changes. Import keys with this file adds them back."
+      : " — to undo now, Discard or reload the page (nothing is saved). After a Save, Import keys with this file adds them back.")));
     out.removed.forEach(function (n) { panel.appendChild(lineRow("✓", null, n, "removed, not saved")); });
     out.failed.forEach(function (n) { panel.appendChild(lineRow("✕", null, n)); });
     addCloseRow();

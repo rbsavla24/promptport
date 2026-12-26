@@ -550,6 +550,75 @@
     if (embedded.length) post("captures", { list: embedded });
     if (lastAssistant) post("assistant-data", tagged(lastAssistant));
   }
+  // The call open in the voicebot panel's Call history drawer: the record the
+  // page itself holds for the drawer's Client analysis list. Up to two copies
+  // (the page's current and previous render); call-analysis.js picks the one
+  // that matches the screen. Only the fields the file needs are handed over.
+  var CALL_FIELDS = ["call_id", "voiceagent_name", "callee_name", "created_at", "answered_at", "ended_at", "scheduled_at", "direction",
+    "hungup_type", "call_duration", "avg_call_latency_seconds", "call_timezone", "source_variables", "analysis"];
+  function openCallRecords() {
+    var out = [], from = [];
+    var lists = document.querySelectorAll('[role="dialog"] [role="tabpanel"][data-state="active"] dl');
+    for (var i = 0; i < lists.length && i < 3; i++) {
+      var names = keysOf(lists[i]), f = null;
+      for (var j = 0; j < names.length; j++) if (names[j].indexOf("__reactFiber$") === 0) f = lists[i][names[j]];
+      for (var up = 0; f && up < 60; up++, f = f.return) {
+        var props = [f.memoizedProps, f.alternate && f.alternate.memoizedProps];
+        for (var p = 0; p < 2; p++) {
+          if (!props[p] || typeof props[p] !== "object") continue;
+          var ks = keysOf(props[p]);
+          for (var k = 0; k < ks.length; k++) {
+            var v = props[p][ks[k]];
+            if (!v || typeof v !== "object" || typeof v.call_id !== "string" || !v.analysis || from.indexOf(v) !== -1) continue;
+            from.push(v);
+            var c = {};
+            for (var n = 0; n < CALL_FIELDS.length; n++) if (v[CALL_FIELDS[n]] !== undefined) c[CALL_FIELDS[n]] = v[CALL_FIELDS[n]];
+            out.push(jsonParse(jsonStringify(c)));
+            if (out.length >= 6) return out;
+          }
+        }
+      }
+    }
+    return out;
+  }
+  // Frames for a hidden tab (v6.1). Chrome runs no requestAnimationFrame in a
+  // background tab, so menus that open "on the next frame" never open there.
+  // While PromptPort imports post-call analysis keys, the page's frame requests are also
+  // kept here, and each "frames" beat from the extension runs the waiting ones
+  // if the tab is hidden. Off again (on: false, or 30 s without a beat) the
+  // page's own function is used untouched.
+  var rafReal = null, cafReal = null, framesUntil = 0, frameNo = 0, waiting = new Map();
+  function runFrame(id, t) {
+    var w = waiting.get(id); if (!w) return;
+    waiting.delete(id);
+    try { cafReal.call(window, w.real); } catch (e) {}
+    w.fn.call(window, t);
+  }
+  function frames(on) {
+    if (on !== true) { framesUntil = 0; return; }
+    framesUntil = now() + 30000;
+    if (!rafReal) {
+      rafReal = window.requestAnimationFrame; cafReal = window.cancelAnimationFrame;
+      window.requestAnimationFrame = function (fn) {
+        if (typeof fn !== "function" || now() > framesUntil) return rafReal.call(window, fn);
+        var id = "pp" + (++frameNo), w = { fn: fn, real: 0 };
+        waiting.set(id, w);
+        w.real = rafReal.call(window, function (t) { runFrame(id, t); });
+        w.id = -frameNo;                 // negative: never clashes with the page's own ids
+        return w.id;
+      };
+      window.cancelAnimationFrame = function (id) {
+        var k = "pp" + (-id);
+        if (id < 0 && waiting.has(k)) { cafReal.call(window, waiting.get(k).real); waiting.delete(k); return; }
+        return cafReal.call(window, id);
+      };
+    }
+    if (document.visibilityState !== "hidden") return;
+    // only the ones waiting now: a frame that asks for the next one waits for the next beat
+    Array.from(waiting.keys()).forEach(function (id) {
+      try { runFrame(id, performance.now()); } catch (e) { setTimeout(function () { throw e; }, 0); }
+    });
+  }
   // Requests come only from the extension (bridge.js → this element); nothing
   // posted on the window is listened to.
   if (bridgeEl) listenOn(bridgeEl, "pp-to-page", function (ev) {
@@ -557,6 +626,12 @@
     try { msg = detailOf(ev); } catch (e) { return; }
     if (!msg || typeof msg !== "object" || msg.__ns !== NS) return;
     if (msg.type === "request-latest") answer(send);
+    else if (msg.type === "call-record-request") {
+      var calls = [];
+      try { calls = openCallRecords(); } catch (e) {}
+      send("call-record", { calls: calls });
+    }
+    else if (msg.type === "frames") frames(msg.on);
     else if (msg.type === "tool-fix") toolFixUntil = msg.on === true ? now() + TOOL_FIX_TTL : 0;
   });
 })();

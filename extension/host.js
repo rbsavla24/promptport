@@ -77,5 +77,40 @@
     else if (any(L.dash5, "url", u)) l = "dash5";
     return l && inApp(pathOf(u), l) ? l : "";
   }
+  // Waiting in a background tab (v6.1). Chrome stretches a hidden tab's timers to
+  // 1 s and more, so short waits there are timed by bg.js. The old way (spinning
+  // on MessageChannel until the time was up) kept a processor core busy per tab,
+  // so several imports at once starved each other; it is only the fallback when
+  // the worker can't be reached. `beat` runs after every wait: during an import
+  // it lets the page draw its waiting frames (see interceptor.js, "frames").
+  function spin(ms, done) {
+    var end = Date.now() + ms, ch = new MessageChannel();
+    ch.port1.onmessage = function () {
+      if (Date.now() >= end) { ch.port1.close(); done(); return; }
+      ch.port2.postMessage(0);
+    };
+    ch.port2.postMessage(0);
+  }
+  function hiddenSleep(ms) {
+    return new Promise(function (res) {
+      var over = false, end = Date.now() + ms;
+      function done() {
+        if (over) return; over = true;
+        try { if (hiddenSleep.beat) hiddenSleep.beat(); } catch (e) {}
+        res();
+      }
+      function fallback() { if (!over) spin(Math.max(0, end - Date.now()), done); }
+      if (ms < 2) { spin(0, done); return; }
+      try {
+        chrome.runtime.sendMessage({ ppTimer: ms }, function (r) {
+          var err = chrome.runtime.lastError;
+          if (err || !r) fallback(); else done();
+        });
+      } catch (e) { fallback(); return; }
+      setTimeout(done, ms + 1000);   // the worker never answered
+    });
+  }
+  hiddenSleep.beat = null;
+  window.PPHiddenSleep = hiddenSleep;
   window.PPHost = { layout: layout, layoutOfUrl: layoutOfUrl, inApp: inApp };
 })();
