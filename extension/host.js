@@ -24,9 +24,7 @@
     if (!m) return null;
     var host = m[2] === "*" ? "[^/]+" : (m[2].indexOf("*.") === 0 ? "(?:[^/]+\\.)?" + esc(m[2].slice(2)) : esc(m[2]));
     return {
-      host: new RegExp("^" + host + "$", "i"),
-      // Match patterns ignore the port (Chrome injects on any port), so does this.
-      url: new RegExp("^" + (m[1] === "*" ? "https?" : m[1]) + ":\\/\\/" + host + "(?::\\d+)?" + esc(m[3]).replace(/\\\*/g, ".*").replace(/\*/g, ".*") + "$", "i")
+      host: new RegExp("^" + host + "$", "i")
     };
   }
   // The part of a layout's host that is the dashboard app (null = all of it).
@@ -34,9 +32,6 @@
   // only its template editor — an existing template or a new one.
   var APP_PATH = { dash5: /^\/dashboard(?:\/|$)/i, dash2: /^\/voicebot(?:\/|$)/i,
     poc: /^\/admin\/templates\/(?:new|[^\/]+\/edit)\/?$/i };
-  function pathOf(url) {
-    try { return new URL(String(url)).pathname; } catch (e) { return ""; }
-  }
   var cache = null;
   function lists() {
     if (cache) return cache;
@@ -67,15 +62,6 @@
     var re = APP_PATH[l];
     var p = String(path != null ? path : (typeof location !== "undefined" ? location.pathname : "") || "");
     return !re || re.test(p);
-  }
-  // Toolbar popup: by full address — the manifest's host match plus the app
-  // path, the same rule the page itself applies (inApp).
-  function layoutOfUrl(url) {
-    var u = String(url || ""), L = lists(), l = "";
-    if (any(L.poc, "url", u)) l = "poc";
-    else if (any(L.dash2, "url", u)) l = "dash2";
-    else if (any(L.dash5, "url", u)) l = "dash5";
-    return l && inApp(pathOf(u), l) ? l : "";
   }
   // Waiting in a background tab (v6.1). Chrome stretches a hidden tab's timers to
   // 1 s and more, so short waits there are timed by bg.js. The old way (spinning
@@ -112,5 +98,5 @@
   }
   hiddenSleep.beat = null;
   window.PPHiddenSleep = hiddenSleep;
-  window.PPHost = { layout: layout, layoutOfUrl: layoutOfUrl, inApp: inApp };
+  window.PPHost = { layout: layout, inApp: inApp };
 })();

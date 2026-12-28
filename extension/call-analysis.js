@@ -16,7 +16,8 @@
   if (window.__ppCallAnalysisLoaded) return;
   window.__ppCallAnalysisLoaded = true;
 
-  var MARK = "data-pp-analysis", NS = "PROMPTPORT_BRIDGE";
+  // Ours carry this copy's id; 6.1 uses data-pp-analysis and removes every one it didn't add.
+  var MARK = "data-pp7-analysis", ME = (window.PPSettings && window.PPSettings.me) || "1", NS = "PROMPTPORT_BRIDGE";
   var bridge = window.__ppBridge || null;
 
   // Part of Post Call Analysis: follows that toolbar switch.
@@ -179,7 +180,7 @@
   function makeButton() {
     var btn = document.createElement("button");
     btn.type = "button";
-    btn.setAttribute(MARK, "1");
+    btn.setAttribute(MARK, ME);
     btn.style.cssText = "display:inline-flex;align-items:center;gap:6px;flex:none;align-self:center;height:32px;margin-left:8px;padding:0 10px;" +
       "border:1px solid var(--color-hairline, #e5e9f0);border-radius:8px;background:#fff;font:inherit;font-size:12.5px;font-weight:700;" +
       "line-height:1;white-space:nowrap;cursor:pointer;";
@@ -202,7 +203,7 @@
     var id = "";
     try { id = new URLSearchParams(location.search).get("call") || ""; } catch (e) {}
     var mine = null;
-    [].forEach.call(document.querySelectorAll("[" + MARK + "]"), function (b) {
+    [].forEach.call(document.querySelectorAll("[" + MARK + '="' + ME + '"]'), function (b) {
       if (row && b.parentElement === row && b._ppCall === id && !mine) mine = b;
       else { clearTimeout(b._ppReset); b.remove(); }
     });
@@ -218,5 +219,7 @@
     new MutationObserver(function () { if (on()) later(); })
       .observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
   } catch (e) {}
+  // another copy of PromptPort takes over after the outcome on the button is gone (3 / 8 s)
+  try { window.PPSettings.holdWhile(function () { return document.querySelector("[" + MARK + '="' + ME + '"]:not([data-state="idle"])'); }); } catch (e) {}
   try { window.PPSettings.onChange(sync); window.PPSettings.ready.then(sync); } catch (e) {}
 })();

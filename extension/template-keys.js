@@ -31,30 +31,22 @@
   var AK_MAX = 300;
   var SRC = "rezolv-template";
   var busy = false;
+  // This copy's id on what it adds: older builds use data-pp-tk-bar / -result and
+  // remove every one of those, a newer copy has its own id in there.
+  var ME = (window.PPSettings && window.PPSettings.me) || "1";
+  var BAR = '[data-pp7-tk-bar="' + ME + '"]', RESULT = '[data-pp7-tk-result="' + ME + '"]';
 
   function norm(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim(); }
   function sleep(ms) {
     // Background tabs stretch setTimeout to 1 s+ (and to 1 min after 5 min),
     // which made an import look paused until the tab came back to front.
-    // In a hidden tab, short waits run on MessageChannel ticks, which Chrome
-    // does not throttle; a visible tab keeps the plain timer.
+    // In a hidden tab, short waits are timed by the background worker, which
+    // Chrome does not throttle; a visible tab keeps the plain timer.
     ms = Math.max(0, +ms || 0);
     var hidden = false;
     try { hidden = document.visibilityState === "hidden"; } catch (e) {}
-    if (!hidden || ms > 5000 || typeof MessageChannel !== "function") return new Promise(function (r) { setTimeout(r, ms); });
-    if (typeof window.PPHiddenSleep === "function") return window.PPHiddenSleep(ms);   // v6.1: timed by the background worker
-    return new Promise(function (r) {
-      var end = Date.now() + ms, ch = new MessageChannel();
-      ch.port1.onmessage = function () {
-        var vis = false;
-        try { vis = document.visibilityState !== "hidden"; } catch (e) {}
-        var left = end - Date.now();
-        if (left <= 0) { ch.port1.close(); r(); return; }
-        if (vis) { ch.port1.close(); setTimeout(r, left); return; }
-        ch.port2.postMessage(0);
-      };
-      ch.port2.postMessage(0);
-    });
+    if (!hidden || ms > 5000 || typeof window.PPHiddenSleep !== "function") return new Promise(function (r) { setTimeout(r, ms); });
+    return window.PPHiddenSleep(ms);   // host.js, v6.1: timed by the background worker
   }
   async function waitFor(fn, ms, step) {
     var t = Date.now();
@@ -171,10 +163,10 @@
   // Same checks as the other dashboards (content.js akParse).
   function parse(text) {
     var j;
-    try { j = JSON.parse(String(text || "").replace(/^﻿/, "")); } catch (e) { return { error: "This post-call analysis keys file is damaged — export it again." }; }
+    try { j = JSON.parse(String(text || "").replace(/^﻿/, "")); } catch (e) { return { error: "This post-call analysis keys file is damaged. Export it again." }; }
     if (!j || j.format !== AK_MARK) return { error: "That isn't a post-call analysis keys file (use Export keys, or a CSV in the sample format)." };
-    if (!Array.isArray(j.keys)) return { error: "This post-call analysis keys file is damaged — export it again." };
-    if (j.keys.length > AK_MAX) return { error: "The file lists " + j.keys.length + " keys — more than " + AK_MAX + "; it was not imported." };
+    if (!Array.isArray(j.keys)) return { error: "This post-call analysis keys file is damaged. Export it again." };
+    if (j.keys.length > AK_MAX) return { error: "The file lists " + j.keys.length + " keys, more than " + AK_MAX + ". It was not imported." };
     var keys = [], seen = Object.create(null), bad = 0, long = 0, dups = [], defs = 0;
     j.keys.forEach(function (k) {
       var name = k && typeof k.name === "string" ? k.name.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/(?![‌‍])\p{Cf}/gu, "").replace(/\s+/g, " ").trim() : "";
@@ -210,13 +202,13 @@
     var first = (text.split(/\r?\n/)[0] || "");
     var sep = (first.split(";").length > first.split(",").length) ? ";" : ",";
     var raw = csvRows(text, sep);
-    if (raw.unclosed) return { error: "The CSV has a quote (\") that never closes — fix it in the sheet and save it as CSV again." };
+    if (raw.unclosed) return { error: "The CSV has a quote (\") that never closes. Fix it in the sheet and save it as CSV again." };
     var rs = raw.filter(function (r) { return r.some(function (x) { return String(x).trim() !== ""; }); });
     if (!rs.length) return { error: "The CSV is empty." };
     var head = rs[0].map(function (h) { return norm(h).toLowerCase().replace(/^﻿/, ""); });
     var col = function (names) { for (var i = 0; i < head.length; i++) if (names.indexOf(head[i]) !== -1) return i; return -1; };
     var iName = col(["name", "key", "key name"]), iType = col(["type", "key type"]), iDef = col(["default", "default value"]);
-    if (iName === -1 || iType === -1) return { error: "That CSV isn't a post-call analysis keys file — its first row must name the columns, with at least name and type." };
+    if (iName === -1 || iType === -1) return { error: "That CSV isn't a post-call analysis keys file: its first row must name the columns, with at least name and type." };
     var keys = rs.slice(1).map(function (r) {
       var cell = function (i) { return i === -1 || i >= r.length ? "" : String(r[i]).trim(); };
       return { name: cell(iName), type: cell(iType) || "String", default: cell(iDef) };
@@ -257,7 +249,7 @@
     if (/\.(json|md|markdown|txt)$/.test(name)) {   // the keys file on its own (v6.1)
       var txt = decodeText(new Uint8Array(await file.arrayBuffer()));
       var js = /^PK[\u0003\u0005]/.test(txt) ? "" : keysJsonIn(txt);
-      if (!js) return { error: "That file has no post-call analysis keys — use the .json or .zip from Export keys, or a .csv in the sample format." };
+      if (!js) return { error: "That file has no post-call analysis keys. Use the .json or .zip from Export keys, or a .csv in the sample format." };
       return parse(js);
     }
     if (!/\.zip$/.test(name)) return { error: "Pick the .zip or .json from Export keys, or a .csv in the sample format." };
@@ -268,7 +260,7 @@
       return /(^|[\/\\])post-call-analysis-keys\.json$/i.test(n) && !/(^|[\/\\])__MACOSX[\/\\]/i.test(n);
     });
     if (!hits.length) return { error: "That ZIP has no post-call analysis keys file (export one with Export keys)." };
-    if (hits.length > 1) return { error: "This ZIP holds more than one post-call analysis keys file — export it again." };
+    if (hits.length > 1) return { error: "This ZIP holds more than one post-call analysis keys file. Export it again." };
     return parse(hits[0].text);
   }
 
@@ -289,7 +281,7 @@
   }
   // The type picker: its hidden <select> first (the page listens to it), then
   // the visible list as a fallback. Checked afterwards by the shown label.
-  async function setType(r, want) {
+  async function setType(r, want, away) {
     var label = PAGE_LABEL[want];
     var shown = function () { return r.trigger && norm(r.trigger.textContent) === label; };
     if (rowType(r) === want && shown()) return true;
@@ -299,19 +291,27 @@
       r.select.dispatchEvent(new Event("change", { bubbles: true }));
       if (await waitFor(shown, 600)) return true;
     }
-    if (r.trigger) {
+    if (r.trigger && !away()) {
       press(r.trigger);
       var opt = await waitFor(function () {
         return [].slice.call(document.querySelectorAll('[role="option"]')).filter(function (o) { return norm(o.textContent) === label; })[0];
       }, 1500);
-      if (opt) { press(opt); if (await waitFor(shown, 1000)) return true; }
-      try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch (e) {}
+      if (opt && !away()) { press(opt); if (await waitFor(shown, 1000)) return true; }
+      if (!away()) { try { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch (e) {} }
     }
     return shown();
   }
 
-  async function runImport(parsed) {
-    var out = { added: [], skipped: [], failed: [], notes: [], blocked: "" };
+  // at: the template's address when Import keys was pressed; nothing is written on another one.
+  // A move is remembered, also when the person comes back: the page is looked at all the time.
+  async function runImport(parsed, at) {
+    var left = false, away = function () { return left || (left = location.pathname !== at); };
+    var eye = setInterval(away, 40);
+    try { return await addKeys(parsed, away); } finally { clearInterval(eye); }
+  }
+  async function addKeys(parsed, away) {
+    var out = { added: [], skipped: [], failed: [], notes: [], blocked: "" }, done = [];
+    if (away()) { out.moved = true; return out; }
     var of = outputFields();
     if (!of || !of.add) { out.blocked = "the Output fields table isn't on the page"; return out; }
     var have = Object.create(null);
@@ -327,35 +327,50 @@
     var list = order.reduce(function (a, t) { return a.concat(by[t]); }, []);
     for (var i = 0; i < list.length; i++) {
       var k = list[i];
+      if (away()) { out.moved = true; break; }
       var ex = have[k.name.toLowerCase()];
       var t = typeForPage(k.type);
       if (ex) {
         var differs = (PAGE_TO_FILE[t.value] || "String") !== ex.type;
-        out.skipped.push(k.name + (differs ? " (already here as " + PAGE_LABEL[typeForPage(ex.type).value] + "; the file has " + PAGE_LABEL[t.value] + " — left as it is)" : ""));
+        out.skipped.push(k.name + (differs ? " (already here as " + PAGE_LABEL[typeForPage(ex.type).value] + "; the file has " + PAGE_LABEL[t.value] + ", left as it is)" : ""));
         continue;
       }
       of = outputFields();
-      if (!of || !of.add) { out.failed.push(k.name + " — the table went away"); continue; }
+      if (!of || !of.add) { out.failed.push(k.name + ": the table went away"); continue; }
       var before = rows(of).length;
       press(of.add);
       var r = await waitFor(function () { var f = outputFields(), rs = f && rows(f); return rs && rs.length > before ? rs[rs.length - 1] : null; }, 2000);
-      if (!r) { out.failed.push(k.name + " — Add field didn't add a row"); continue; }
+      if (away()) { out.moved = true; break; }
+      if (!r) { out.failed.push(k.name + ": Add field didn't add a row"); continue; }
       setInput(r.key, k.name);
       await sleep(30);
       await waitFor(function () { return norm(r.key.value) === k.name; }, 50, 20);
-      var typed = await setType(r, t.value);
+      if (away()) { out.moved = true; break; }
+      var typed = await setType(r, t.value, away);
+      if (away()) { out.moved = true; break; }
       if (norm(r.key.value) !== k.name) {
-        out.failed.push(k.name + " — the key didn't take; that empty row is left on the page");
+        out.failed.push(k.name + ": the key didn't take; that empty row is left on the page");
         continue;
       }
       if (!typed) {
-        out.failed.push(k.name + " — added, but its type couldn't be set to " + PAGE_LABEL[t.value] + " (it shows " + norm(r.trigger ? r.trigger.textContent : "") + "); set it by hand");
+        out.failed.push(k.name + ": added, but its type couldn't be set to " + PAGE_LABEL[t.value] + " (it shows " + norm(r.trigger ? r.trigger.textContent : "") + "); set it by hand");
         continue;
       }
       have[k.name.toLowerCase()] = { name: k.name, type: PAGE_TO_FILE[t.value] };
-      out.added.push(k.name + " — " + PAGE_LABEL[t.value] + (r.key.getAttribute("aria-invalid") === "true" ? " (the page marks this key as invalid — check it)" : ""));
+      done.push(k.name);
+      out.added.push(k.name + ": " + PAGE_LABEL[t.value] + (r.key.getAttribute("aria-invalid") === "true" ? " (the page marks this key as invalid, check it)" : ""));
       if (t.note) out.notes.push(k.name + ": " + t.note);
     }
+    if (away()) { out.moved = true; return out; }
+    // only what is still on the page counts as added (the page may have loaded its fields again)
+    of = outputFields();
+    var now = Object.create(null);
+    if (of) readKeys(of).forEach(function (x) { now[x.name] = true; });
+    out.added = out.added.filter(function (x, n) {
+      if (now[done[n]]) return true;
+      out.failed.push(done[n] + ": not on the page any more, import it again");
+      return false;
+    });
     return out;
   }
 
@@ -366,10 +381,10 @@
     try { ensure(); } catch (e) {}
     of = outputFields() || of;
     if (!of || !of.card.isConnected) return;
-    var old = of.card.querySelector("[data-pp-tk-result]");
+    var old = of.card.querySelector(RESULT);
     if (old) old.remove();
     var box = document.createElement("div");
-    box.setAttribute("data-pp-tk-result", "1");
+    box.setAttribute("data-pp7-tk-result", ME);
     box.setAttribute("role", "status");
     box.style.cssText = "margin-top:12px;padding:12px 14px;border:1px solid currentColor;border-radius:10px;font-size:13px;line-height:1.5;opacity:.9";
     var h = document.createElement("div"); h.style.fontWeight = "600"; h.textContent = title; box.appendChild(h);
@@ -383,7 +398,7 @@
     x.style.cssText = "margin-top:8px;text-decoration:underline;background:none;border:0;padding:0;cursor:pointer;font:inherit";
     x.addEventListener("click", function (e) { e.preventDefault(); e.stopPropagation(); box.remove(); });
     box.appendChild(x);
-    var bar = of.card.querySelector("[data-pp-tk-bar]");
+    var bar = of.card.querySelector(BAR);
     (bar && bar.parentNode ? bar.parentNode.insertBefore(box, bar.nextSibling) : of.card.appendChild(box));
     try { h.tabIndex = -1; h.focus(); } catch (e) {}
   }
@@ -444,22 +459,21 @@
     saveZip([{ name: AK_FILE, content: buildFile(keys) }], name);
     showResult(of, keys.length + " output field" + (keys.length === 1 ? "" : "s") + " exported", [], name);
   }
-  var _pick = null;
   function pickFile() {
     var inp = document.createElement("input");
     inp.type = "file"; inp.accept = ".zip,.json,.md,.csv,.txt,application/zip,application/json,text/markdown,text/csv,text/plain";
     inp.style.display = "none";
-    _pick = inp;
+    var at = location.pathname;
     inp.addEventListener("change", function () {
       var f = inp.files && inp.files[0];
       try { inp.remove(); } catch (e) {}
-      _pick = null;
-      if (f) doImport(f);
+      if (f) doImport(f, at);
     });
     document.body.appendChild(inp);
     inp.click();
   }
-  async function doImport(file) {
+  var MOVED = "Another template was opened. Nothing was written there. Go back to the first template, check its fields, then try again.";
+  async function doImport(file, at) {
     if (busy) return;
     busy = true;
     var of = outputFields(), parsed, out;
@@ -467,12 +481,13 @@
       parsed = await readFile(file);
       if (parsed.error) { showResult(of, "Nothing was imported", [], parsed.error); return; }
       if (!parsed.keys.length) { showResult(of, "Nothing was imported", [], "The file has no keys."); return; }
-      out = await runImport(parsed);
+      out = await runImport(parsed, at);
     } catch (e) {
-      showResult(outputFields(), "Import stopped", [], "Something went wrong — rows added so far stay on the page (not saved).");
+      showResult(outputFields(), "Import stopped", [], "Something went wrong. Rows added so far stay on the page (not saved).");
       return;
     } finally { busy = false; }
     of = outputFields();
+    if (out.moved) { showResult(of, "Import stopped", [], MOVED); return; }
     if (out.blocked) { showResult(of, "Nothing was imported", [], "Stopped: " + out.blocked + "."); return; }
     var lines = [];
     out.added.forEach(function (x) { lines.push("✓ " + x); });
@@ -480,7 +495,7 @@
     out.skipped.forEach(function (x) { lines.push("Already here: " + x); });
     out.notes.forEach(function (x) { lines.push("Note: " + x); });
     showResult(of,
-      out.added.length ? out.added.length + " output field" + (out.added.length === 1 ? "" : "s") + " added — not saved yet" : "No output fields were added",
+      out.added.length ? out.added.length + " output field" + (out.added.length === 1 ? "" : "s") + " added, not saved yet" : "No output fields were added",
       lines,
       out.added.length ? "Check them, then press Save changes to keep them (Cancel drops them)." : "");
   }
@@ -505,9 +520,10 @@
       var n = rows(of).length;
       if (!n) { showResult(of, "Nothing to remove", [], "There are no output fields."); return; }
       wrap.textContent = "";
+      var at = location.pathname;
       var yes = makeBtn("Yes, remove " + n + " field" + (n === 1 ? "" : "s"), like, function () {
         clearTimeout(timer); yes.disabled = true; no.disabled = true;
-        removeAll().then(idle, idle);
+        removeAll(at).then(idle, idle);
       }, "bin");
       yes.style.background = red; yes.style.borderColor = red; yes.style.color = "#fff"; yes.style.marginLeft = "auto";
       var no = makeBtn("Cancel", like, idle);
@@ -519,8 +535,10 @@
     idle();
     return wrap;
   }
-  async function removeAll() {
+  async function removeAll(at) {   // at: the template's address when Remove all was pressed
     if (busy) return;
+    var away = function () { return location.pathname !== at; };
+    if (away()) { showResult(outputFields(), "Remove all stopped", [], MOVED); return; }
     busy = true;
     var of = outputFields(), removed = 0, before = 0, backup = "";
     try {
@@ -535,18 +553,20 @@
       }
       // the last row first, so the others keep their place; one pass per row at most
       for (var pass = 0; pass < before + 3; pass++) {
+        if (away()) break;
         of = outputFields(); if (!of) break;
         var rs = rows(of); if (!rs.length) break;
         var last = rs[rs.length - 1];
         if (!last.remove) break;
         press(last.remove);
-        await waitFor(function () { var f = outputFields(); return f && rows(f).length < rs.length; }, 1500);
+        await waitFor(function () { var f = outputFields(); return away() || (f && rows(f).length < rs.length); }, 1500);
       }
+      if (away()) { showResult(outputFields(), "Remove all stopped", [], MOVED); return; }
       of = outputFields();
       removed = before - (of ? rows(of).length : before);
     } finally { busy = false; }
     var left = before - removed;
-    showResult(of, removed ? removed + " output field" + (removed === 1 ? "" : "s") + " removed on the page — not saved" : "No output fields were removed",
+    showResult(of, removed ? removed + " output field" + (removed === 1 ? "" : "s") + " removed on the page, not saved" : "No output fields were removed",
       backup ? ["Backup downloaded first: " + backup] : [],
       (left ? left + " couldn't be removed. " : "") + "Press Save changes to keep this, or Cancel / reload the page to bring them back.");
   }
@@ -555,18 +575,18 @@
   function keysOn() { try { return !!(window.PPSettings && window.PPSettings.has("keys")); } catch (e) { return false; } }
   function ensure() {
     if (!keysOn()) {
-      if (!busy) [].forEach.call(document.querySelectorAll("[data-pp-tk-bar]"), function (n) { n.remove(); });
+      if (!busy) [].forEach.call(document.querySelectorAll(BAR), function (n) { n.remove(); });
       return;
     }
     var of = outputFields();
     if (!of || !of.add) return;
-    if (of.card.querySelector("[data-pp-tk-bar]")) return;
+    if (of.card.querySelector(BAR)) return;
     var like = of.add;
     // Add field shares its block with the table's scroll box, so that block is
     // never restyled: our buttons sit in their own inline row right beside Add
     // field, filling the rest of the line (Remove all at its far right).
     var span = document.createElement("span");
-    span.setAttribute("data-pp-tk-bar", "1");
+    span.setAttribute("data-pp7-tk-bar", ME);
     var addW = Math.round(like.getBoundingClientRect().width) || 110;
     span.style.cssText = "display:inline-flex;align-items:center;gap:8px;vertical-align:top;margin:0 0 0 8px;width:calc(100% - " + (addW + 12) + "px)";
     span.appendChild(makeBtn("Export keys", like, doExport, "down"));
@@ -580,10 +600,12 @@
   // A note from a task that finished after the switch went off stays.
   var wasOn = null;
   try {
+    // another copy of PromptPort takes over only when nothing runs and no note is left to read
+    window.PPSettings.holdWhile(function () { return busy || document.querySelector(RESULT); });
     window.PPSettings.ready.then(function () { wasOn = keysOn(); });
     window.PPSettings.onChange(function () {
       var on = keysOn();
-      if (wasOn && !on && !busy) [].forEach.call(document.querySelectorAll("[data-pp-tk-result]"), function (n) { n.remove(); });
+      if (wasOn && !on && !busy) [].forEach.call(document.querySelectorAll(RESULT), function (n) { n.remove(); });
       wasOn = on;
     });
   } catch (e) {}

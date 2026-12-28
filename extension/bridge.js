@@ -4,7 +4,10 @@
  *
  * Both scripts run before any page script. They meet on one
  * <promptport-bridge> element: whichever runs first adds it under <html>, the
- * other takes it out again at once (and says "pp-hello" on it); if no partner
+ * other takes it out again at once (and says "pp-hello" on it). Its data-pp says
+ * who added it ("7b" this script, "7i" interceptor.js; older builds: "1"), so
+ * another copy of PromptPort on the page never ends up on this channel: a
+ * script only ever takes a partner's element. If no partner
  * shows up, the first one takes it out before the first page script runs.
  * From then on the element is detached and only these two scripts hold it.
  * That keeps the page out of the channel in practice, but interceptor.js shares
@@ -47,7 +50,7 @@
     if (de) {
       var TAG = "promptport-bridge";
       for (var c = de.firstElementChild; c; c = c.nextElementSibling) {
-        if (c.localName === TAG && c.getAttribute("data-pp") === "1") { el = c; break; }
+        if (c.localName === TAG && c.getAttribute("data-pp") === "7i") { el = c; break; }
       }
       if (el) {
         // Second of the two: take it out now and tell the other side.
@@ -55,7 +58,7 @@
         try { dispatch.call(el, new CE("pp-hello", { detail: null })); } catch (e) {}
       } else {
         el = document.createElement(TAG);
-        el.setAttribute("data-pp", "1");
+        el.setAttribute("data-pp", "7b");
         var mo = null, dropped = false, own = el;
         // One-shot: the backstops below do nothing once it has run.
         var drop = function () {
@@ -70,7 +73,10 @@
         // No partner in this document_start batch: out before the first page
         // script (the parser's insertions fire this at the checkpoint it runs
         // before each script). setTimeout / readystatechange are backstops.
-        try { mo = new MutationObserver(drop); mo.observe(document, { childList: true, subtree: true }); } catch (e) {}
+        try { mo = new MutationObserver(function (recs) {
+          // another copy's element coming or going is not the page starting
+          if (recs.some(function (r) { return [].some.call(r.addedNodes, function (n) { return n.localName !== TAG; }); })) drop();
+        }); mo.observe(document, { childList: true, subtree: true }); } catch (e) {}
         setTimeout(drop, 0);
         listen.call(document, "readystatechange", drop, { once: true });
       }

@@ -28,7 +28,9 @@
   var TIME_RE = /^\s*\d{1,2}:\d{2}(?::\d{2})?\s*\/\s*\d{1,2}:\d{2}(?::\d{2})?\s*$/;
   var AUDIO_RE = /\.(mp3|wav|m4a|ogg|aac|webm)$/i;
   var MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
-  var MARK = "data-pp-rec";
+  // Ours carry this copy's id; older builds' buttons are [data-pp-rec].
+  var MARK = "data-pp7-rec", ME = (window.PPSettings && window.PPSettings.me) || "1";
+  var MINE = "[" + MARK + '="' + ME + '"]', PLAY = "button:not([" + MARK + "]):not([data-pp-rec])";
   // A player appears a moment after its call is opened, and the page starts
   // loading that call's recording at the same moment.
   var BEFORE_MS = 1500, AFTER_MS = 20000;
@@ -105,7 +107,7 @@
   }
 
   // ---- finding the player ----------------------------------------------------
-  function hasPlay(box) { return !!(box && box.querySelector("button:not([" + MARK + "])")); }
+  function hasPlay(box) { return !!(box && box.querySelector(PLAY)); }
   // The player box for a time text ("0:00 / 4:39"): the nearest ancestor (up to
   // 4 levels) that also holds a real button (Play). None → not a player.
   function playerFor(timeEl) {
@@ -151,6 +153,7 @@
     btn.title = title || IDLE_TITLE;
     btn.setAttribute("aria-label", btn.title);
     clearTimeout(btn._ppReset);
+    btn._ppAt = Date.now();
     if (state === "done") btn._ppReset = setTimeout(function () { setState(btn, "idle"); }, 3000);
   }
 
@@ -170,11 +173,11 @@
   async function download(btn, player) {
     if (btn.disabled) return;
     var rec = recordingFor(btn._ppBorn || 0);
-    if (rec.why === "none") { setState(btn, "error", "This call's recording hasn't loaded yet — wait a moment (or press play once), then try again."); return; }
-    if (rec.why === "many") { setState(btn, "error", "More than one recording loaded at once — close and reopen this call, then try again."); return; }
+    if (rec.why === "none") { setState(btn, "error", "This call's recording hasn't loaded yet. Wait a moment (or press play once), then try again."); return; }
+    if (rec.why === "many") { setState(btn, "error", "More than one recording loaded at once. Close and reopen this call, then try again."); return; }
     var dd = callDay(player);
     if (rec.day != null && dd != null && Math.abs(rec.day - dd) > 86400000) {
-      setState(btn, "error", "The loaded recording doesn't match this call's date — close and reopen the call, then try again.");
+      setState(btn, "error", "The loaded recording doesn't match this call's date. Close and reopen the call, then try again.");
       return;
     }
     btn.disabled = true;
@@ -193,8 +196,8 @@
     } catch (e) {
       var expired = String(e && e.message) === "expired";
       setState(btn, "error", expired
-        ? "The recording link has expired — close and reopen the call, then try again."
-        : "Couldn't download the recording — close and reopen the call, then try again.");
+        ? "The recording link has expired. Close and reopen the call, then try again."
+        : "Couldn't download the recording. Close and reopen the call, then try again.");
     } finally {
       btn.disabled = false;
     }
@@ -203,11 +206,11 @@
   function makeButton(player) {
     var btn = document.createElement("button");
     btn.type = "button";
-    btn.setAttribute(MARK, "1");
+    btn.setAttribute(MARK, ME);
     btn._ppBorn = performance.now();   // when this call's player appeared
     // Same look as the Play button beside it: borrow its classes, with the
     // same values inline in case the page's styles change.
-    var play = player.querySelector("button:not([" + MARK + "])");
+    var play = player.querySelector(PLAY);
     if (play && play.className) btn.className = play.className;
     btn.style.cssText = "cursor:pointer;border:none;border-radius:6px;background:#fff;padding:8px;margin-left:8px;" +
       "display:inline-flex;align-items:center;justify-content:center;flex:none;line-height:0;";
@@ -229,7 +232,7 @@
   }
 
   function addTo(player) {
-    if (player.querySelector("[" + MARK + "]")) return;
+    if (player.querySelector(MINE)) return;
     player.appendChild(makeButton(player));
   }
   // Only the parts of the page that changed are looked at (a big list page
@@ -239,7 +242,7 @@
   function scanIn(root) {
     if (!root || !inClientApp() || !audioOn()) return;
     timeLeaves(root).forEach(function (t) {
-      if (t.closest("[" + MARK + "]")) return;
+      if (t.closest("[" + MARK + "],[data-pp-rec]")) return;
       var p = playerFor(t);
       if (p) addTo(p);
     });
@@ -257,7 +260,7 @@
       for (var i = 0; i < muts.length; i++) {
         var m = muts[i];
         if (m.type === "characterData") { if (m.target.parentElement) pending.push(m.target.parentElement); continue; }
-        if (m.target && m.target.nodeType === 1 && m.target.closest && m.target.closest("[" + MARK + "]")) continue;
+        if (m.target && m.target.nodeType === 1 && m.target.closest && m.target.closest("[" + MARK + "],[data-pp-rec]")) continue;
         for (var j = 0; j < m.addedNodes.length; j++) {
           var n = m.addedNodes[j];
           if (n.nodeType === 1) pending.push(n);
@@ -269,7 +272,17 @@
   } catch (e) {}
   function applySwitch() {
     if (audioOn()) { if (document.body) scanIn(document.body); }
-    else [].forEach.call(document.querySelectorAll("[" + MARK + "]"), function (n) { if (n.getAttribute("data-state") !== "busy") n.remove(); });
+    else [].forEach.call(document.querySelectorAll(MINE), function (n) { if (n.getAttribute("data-state") !== "busy") n.remove(); });
   }
+  // another copy of PromptPort takes over only after a running download, and
+  // after its outcome (shown on the button only) could be seen
+  try {
+    window.PPSettings.holdWhile(function () {
+      return [].some.call(document.querySelectorAll(MINE), function (b) {
+        var s = b.getAttribute("data-state");
+        return s === "busy" || (s !== "idle" && Date.now() - b._ppAt < 8000);
+      });
+    });
+  } catch (e) {}
   try { window.PPSettings.onChange(applySwitch); window.PPSettings.ready.then(applySwitch); } catch (e) {}
 })();

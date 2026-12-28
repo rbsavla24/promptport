@@ -493,7 +493,7 @@
     return out;
   }
   function webhookHeaderNote(w) {
-    return "Webhook '" + (w.name || w.url) + "': has " + w.headerCount + " header(s) — headers are not ported; add them on the destination.";
+    return "Webhook '" + (w.name || w.url) + "': has " + w.headerCount + " header(s). Headers are not ported: add them on the destination.";
   }
 
   // ---- 5. Tools: parsed from api-tool-fields captures (per phase) ---------
@@ -692,7 +692,7 @@
         if (iv.json) {
           // an object/array value: in a Body it is a JSON row; elsewhere JSON text
           if (section === "body" && item.kind !== "variable" && item.kind !== "jq") item.kind = "json";
-          if (notes) notes.push((section || "item") + " '" + k + "' holds an object — carried as JSON text " + (v.length > 60 ? v.slice(0, 57) + "..." : v) + "; check it on the destination.");
+          if (notes) notes.push((section || "item") + " '" + k + "' holds an object, carried as JSON text " + (v.length > 60 ? v.slice(0, 57) + "..." : v) + "; check it on the destination.");
         }
         out.push(item);
       });
@@ -740,10 +740,10 @@
     return { url: "https://" + s.replace(/^\/\//, ""), added: true };
   }
   function dash2ToolUrlWarnNote(name, url, warn) {
-    return "Tool '" + (name || "(unnamed)") + "': URL " + url + " " + warn + " — left as is; set the full URL on the destination.";
+    return "Tool '" + (name || "(unnamed)") + "': URL " + url + " " + warn + ". Left as is; set the full URL on the destination.";
   }
   function dash2ToolUrlNote(name, from, to) {
-    return "Tool '" + (name || "(unnamed)") + "': URL had no scheme — https:// added (" + from + " → " + to + ").";
+    return "Tool '" + (name || "(unnamed)") + "': URL had no scheme, so https:// was added (" + from + " → " + to + ").";
   }
 
   // JQ on the 2-field dashboard (confirmed live 2026-11-02 with send_payment_link):
@@ -1163,7 +1163,7 @@
     }
     return cands[cands.length - 1].agent;   // newest
   }
-  var BOT_NOT_LOADED = "This bot's data hasn't loaded yet — reload the page and try again.";
+  var BOT_NOT_LOADED = "This bot's data hasn't loaded yet. Reload the page and try again.";
   // The bot id in a /v1/<kind>/<id> url ("" when absent).
   function d2UrlBotId(u, kind) {
     var m = urlPath(u).match(new RegExp("/v1/" + kind + "/([^/]+)/?$", "i"));
@@ -1228,7 +1228,7 @@
   }
   function d2ExtraFields(r) { return Object.keys(r).filter(function (k) { return k !== "type" && k !== "value"; }); }
   function d2EmptyKeyNote(label) {
-    return label + " row with an empty key (no name) — not ported; add it by hand on the destination if it is needed.";
+    return label + " row with an empty key (no name): not ported; add it by hand on the destination if it is needed.";
   }
   // Shaped like a wrapper ({type,value} only) but not a known row type: most
   // likely bare JSON that happens to use those keys -- carried as JSON, noted.
@@ -1264,7 +1264,7 @@
         var val = (v == null) ? "" : (typeof v === "string" ? v : (typeof v === "object" ? JSON.stringify(v) : String(v)));
         if (!d2PushTyped(out, key, type, val)) {
           out.push({ key: key, value: val, type: type });
-          notes.push(label + " row '" + key + "' has type " + type + " — kept as-is; check it on the destination.");
+          notes.push(label + " row '" + key + "' has type " + type + ", kept as-is; check it on the destination.");
         }
       });
       return out;
@@ -1276,7 +1276,7 @@
         d2PushTyped(out, key, norm(r.type), r.value);
         var extra = d2ExtraFields(r);
         if (extra.length) notes.push(label + " row '" + key + "' has extra field(s) " + extra.join(", ") +
-          " — read as a " + norm(r.type) + " row; the extra fields are not ported.");
+          ": read as a " + norm(r.type) + " row; the extra fields are not ported.");
         return;
       }
       // a JSON row: the stored value IS the JSON (object, array, string, number, ...)
@@ -1284,7 +1284,7 @@
       out.push({ key: key, value: text === undefined ? "null" : text, type: "json" });
       if (d2LooksWrapped(r))
         notes.push(label + " row '" + key + "' looks like a row of unknown type '" + r.type +
-          "' — carried as a JSON row with exactly that content; check it on the destination.");
+          "', carried as a JSON row with exactly that content; check it on the destination.");
     });
     return out;
   }
@@ -1312,14 +1312,14 @@
           var nm = val.replace(/^\{\{\s*|\s*\}\}$/g, "").replace(/^custom_args\./, "");
           if (nm) {
             segs.push("{{" + nm + "}}");
-            notes.push(label + ": URL path segment '" + nm + "' is a variable — carried as {{" + nm + "}} in the URL; check it on the destination.");
+            notes.push(label + ": URL path segment '" + nm + "' is a variable, carried as {{" + nm + "}} in the URL; check it on the destination.");
           }
           return;
         }
-        notes.push(label + ": URL path segment of type " + ty + " (" + val + ") can't be written into the URL — not ported; add it on the destination.");
+        notes.push(label + ": URL path segment of type " + ty + " (" + val + ") can't be written into the URL, so it is not ported; add it on the destination.");
         return;
       }
-      notes.push(label + ": URL path segment " + d2JsonText(s) + " is not text — not ported; add it on the destination.");
+      notes.push(label + ": URL path segment " + d2JsonText(s) + " is not text, so it is not ported; add it on the destination.");
     });
     return segs;
   }
@@ -1390,8 +1390,8 @@
       });
       var objs = merged.filter(isObj).length;
       if (b.total !== null && objs < b.total)
-        notes.push(PHASE_LABEL[phase] + " tools: only " + objs + " of " + b.total + " were captured (the list has more pages) — " +
-          "page through the " + PHASE_LABEL[phase] + " tools list so every page loads, then export again.");
+        notes.push(PHASE_LABEL[phase] + " tools: only " + objs + " of " + b.total + " were captured (the list has more pages). " +
+          "Page through the " + PHASE_LABEL[phase] + " tools list so every page loads, then export again.");
       // execution order first (stable; tools without one keep their place after the ordered ones)
       newest[phase] = merged.map(function (t, i) {
         var eo = isObj(t) ? t.execution_order : null;
@@ -1422,7 +1422,7 @@
         var method = (strOr(cfg.method) || "POST").toUpperCase();
         var enabled = t.enabled !== false;
         var om = isObj(t.output_mapping) ? t.output_mapping : {};
-        if (Object.keys(om).length) notes.push(label + ": has an output mapping — kept as-is; check it on the destination.");
+        if (Object.keys(om).length) notes.push(label + ": has an output mapping, kept as-is; check it on the destination.");
         byPhase[phase].push({
           phase: phase, name: name, method: method, url: url, enabled: enabled,
           raw: {
@@ -1461,7 +1461,7 @@
       var evs = (Array.isArray(w.events) ? w.events : []).map(function (v) {
         v = String(v);
         if (labels[v]) return labels[v];
-        notes.push("Webhook '" + (nm || w.url) + "': unknown event " + v + " — kept as-is.");
+        notes.push("Webhook '" + (nm || w.url) + "': unknown event " + v + ", kept as-is.");
         return v;
       });
       if (isObj(w.headers) && Object.keys(w.headers).length) {
@@ -1487,7 +1487,7 @@
       else {
         type = "String";
         var desc = n === "array" ? "array of " + JSON.stringify(p.items && p.items.type) : JSON.stringify(t);
-        notes.push("Analysis key '" + name + "': type " + desc + " not recognised — exported as String; check it on the destination.");
+        notes.push("Analysis key '" + name + "': type " + desc + " not recognised, exported as String; check it on the destination.");
       }
       return { name: name, type: type, required: req.indexOf(name) !== -1 };
     });
@@ -1500,7 +1500,7 @@
     var provider = (ui && strOr(ui.provider)) || d2Provider(entries, o);
     var model = (ui && (strOr(ui.model) || strOr(ui.name))) || d2Name(o) || d2Model(o);
     if (id && (!provider || !model))
-      notes.push(label + " name not captured (id " + id + ") — open the " + label + " settings tab before exporting, or set it by hand on the destination.");
+      notes.push(label + " name not captured (id " + id + "). Open the " + label + " settings tab before exporting, or set it by hand on the destination.");
     var r = { id: id || "", provider: provider };
     r[nameField || "model"] = model;
     return r;
@@ -1510,7 +1510,7 @@
     var entries = d2Entries(opts);
     var agent = d2PickAgent(entries, opts.botId);
     if (!agent && strOr(opts.botId) && d2PickAgent(entries, "")) return { ok: false, reason: BOT_NOT_LOADED };
-    if (!agent) return { ok: false, reason: "No 2-field bot data captured yet — open the bot so it loads, then try again." };
+    if (!agent) return { ok: false, reason: "No 2-field bot data captured yet. Open the bot so it loads, then try again." };
     var uiNames = isObj(opts.uiNames) ? opts.uiNames : {};
     var botId = strOr(opts.botId) || strOr(agent.id);
     var notes = [], skipped = [];
@@ -1524,7 +1524,7 @@
       var t = isObj(v) ? norm(v.type) : "";
       var type = t === "date" ? "Date" : "String";
       if (t && t !== "date" && t !== "string")
-        notes.push("Variable '" + name + "': type " + v.type + " not recognised — exported as String.");
+        notes.push("Variable '" + name + "': type " + v.type + " not recognised, exported as String.");
       vars.push({ name: name, type: type });
     });
 
@@ -1540,7 +1540,7 @@
         provider: (uv && strOr(uv.provider)) || d2Provider(entries, vo),
         model: (uv && strOr(uv.model)) || d2Model(vo)
       };
-      if (!voice.name) notes.push("Voice name not captured (id " + vid + ") — open Language and Voice before exporting, or pick the voice by hand on the destination.");
+      if (!voice.name) notes.push("Voice name not captured (id " + vid + "). Open Language and Voice before exporting, or pick the voice by hand on the destination.");
     }
     var sp = ac.speech_rate, speed = null;
     if (typeof sp === "number" && isFinite(sp)) speed = sp;
@@ -1597,7 +1597,7 @@
     };
     skipped.forEach(function (t) {
       notes.push("Tool '" + (t.name || "(unnamed)") + "' (" + (t.toolType || "non-API") +
-        (t.phase ? ", " + t.phase : "") + ") " + (t.why ? "— " + t.why + " — not ported." : "is not a cURL/API tool — not ported."));
+        (t.phase ? ", " + t.phase : "") + ")" + (t.why ? ": " + t.why + ". Not ported." : " is not a cURL/API tool, so it is not ported."));
     });
     return { ok: true, config: config };
   }
@@ -1620,7 +1620,7 @@
     var botIdWanted = strOr(opts.botId);
     var agent = opts.agent || pickAgent(captures, botIdWanted);
     if (!agent && botIdWanted && pickAgent(captures, "")) return { ok: false, reason: BOT_NOT_LOADED };
-    if (!agent) return { ok: false, reason: "No source bot data captured yet — open the bot and try again." };
+    if (!agent) return { ok: false, reason: "No source bot data captured yet. Open the bot and try again." };
 
     var ident = botIdentity(agent);
     agent = activeVersionView(agent);   // several versions: export the ACTIVE one
@@ -1667,7 +1667,7 @@
     };
     skippedTools.forEach(function (t) {
       config.notes.push("Tool '" + (t.name || "(unnamed)") + "' (" + (t.toolType || "non-API") +
-        (t.phase ? ", " + t.phase : "") + ") " + (t.why ? "— " + t.why + " — not ported." : "is not a cURL/API tool — not ported."));
+        (t.phase ? ", " + t.phase : "") + ")" + (t.why ? ": " + t.why + ". Not ported." : " is not a cURL/API tool, so it is not ported."));
     });
     webhooks.forEach(function (w) { if (w.headerCount) config.notes.push(webhookHeaderNote(w)); });
 
@@ -1711,7 +1711,7 @@
   // Cross-platform mapping of a parsed config for a given destination platform.
   // Returns the destination-ready data plus the flags/notes to show the user.
   function listOf(x) { return Array.isArray(x) ? x.filter(isObj) : []; }
-  var NEWER_FORMAT_NOTE = "This file was made by a newer PromptPort — some settings may not import.";
+  var NEWER_FORMAT_NOTE = "This file was made by a newer PromptPort. Some settings may not import.";
   // Root .custom_args written as .["custom_args"] (same meaning in jq), so that
   // jqForDash2 leaves the expression alone. Used for a 2-field SOURCE, whose JQ
   // is already in this dashboard's form (there custom_args is a real variable name).
@@ -1746,15 +1746,12 @@
   // spaces around it; a query string is kept on the new address, a #part dropped.
   var GATEWAY_HOST = "external-gateway.gorezolv.com";
   var GREENBOT_PATH = "/api/v1/rezolv/greenbot/callback/voicebot", VOICEBOT_PATH = "/api/v1/rezolv/voicebot/webhook";
-  var RINGG_GREENBOT_CALLBACK = "https://" + GATEWAY_HOST + GREENBOT_PATH;
   var REZOLV_VOICEBOT_WEBHOOK = "https://" + GATEWAY_HOST + VOICEBOT_PATH;
   function gatewayParts(url) {
     var m = /^https?:\/\/([^\/?#]+)(\/[^?#]*?)\/*(\?[^#]*)?(?:#.*)?$/i.exec(String(url == null ? "" : url).trim());
     if (!m || m[1].toLowerCase() !== GATEWAY_HOST) return null;
     return { path: m[2].toLowerCase(), query: m[3] && m[3] !== "?" ? m[3] : "" };
   }
-  function isRinggGreenbotCallback(url) { var g = gatewayParts(url); return !!g && g.path === GREENBOT_PATH; }
-  function isRezolvVoicebotWebhook(url) { var g = gatewayParts(url); return !!g && g.path === VOICEBOT_PATH; }
   // One key per voicebot-webhook address (same path and query = same webhook);
   // "" for any other URL.
   function voicebotWebhookKey(url) { var g = gatewayParts(url); return g && g.path === VOICEBOT_PATH ? "vb" + g.query : ""; }
@@ -1786,8 +1783,8 @@
     var badVars = dataVars.filter(function (x) { return !named(x); }).length;
     var badKeys = anKeys.filter(function (x) { return !named(x); }).length;
     dataVars = dataVars.filter(named); anKeys = anKeys.filter(named);
-    if (badVars) notes.push(badVars + " variable" + (badVars > 1 ? "s" : "") + " in the file had no name — skipped.");
-    if (badKeys) notes.push(badKeys + " analysis key" + (badKeys > 1 ? "s" : "") + " in the file had no name — skipped.");
+    if (badVars) notes.push(badVars + " variable" + (badVars > 1 ? "s" : "") + " in the file had no name, skipped.");
+    if (badKeys) notes.push(badKeys + " analysis key" + (badKeys > 1 ? "s" : "") + " in the file had no name, skipped.");
     var outLV = (destPlatform === DASH2)
       ? { primaryLanguage: langToName(lv.primaryLanguage), secondaryLanguage: langToName(lv.secondaryLanguage) }
       : lv;
@@ -1834,7 +1831,7 @@
       dataEvents.forEach(function (w) {
         if (w.headerCount) notes.push(webhookHeaderNote(w));
         var m = String(w.method || "POST").toUpperCase();
-        if (m !== "POST") notes.push("Webhook '" + (w.name || w.url) + "': method " + m + " is not set by the import — check it on the destination.");
+        if (m !== "POST") notes.push("Webhook '" + (w.name || w.url) + "': method " + m + " is not set by the import. Check it on the destination.");
       });
     }
 
@@ -1863,7 +1860,7 @@
     if (destPlatform === DASH2) {
       [lv.primaryLanguage, lv.secondaryLanguage].forEach(function (code) {
         if (langUnknownCode(code))
-          notes.push("Language code " + String(code).trim() + " not recognised — carried as is; pick the language by hand on the destination.");
+          notes.push("Language code " + String(code).trim() + " not recognised, carried as is; pick the language by hand on the destination.");
       });
     }
 
@@ -1879,7 +1876,7 @@
         var srcType = norm(v.type);
         if (srcType && srcType !== "string") {
           notes.push("Variable '" + v.name + "': source type " + v.type +
-                     " ignored — custom variables on this dashboard are created as String.");
+                     " ignored: custom variables on this dashboard are created as String.");
         }
         out.variables.push({ name: v.name, type: "String" });
       } else {
@@ -1903,7 +1900,7 @@
       // The 2-field dashboard's keys have no default value: list the ones that can't be carried.
       var defs = anKeys.filter(function (k) { return k.default != null && String(k.default) !== ""; })
         .map(function (k) { return k.name + " = " + JSON.stringify(String(k.default)); });
-      if (defs.length) notes.push("Analysis key defaults can't be set on this dashboard — not ported: " + defs.join(", ") +
+      if (defs.length) notes.push("Analysis key defaults can't be set on this dashboard. Not ported: " + defs.join(", ") +
         ". Mention them in the analysis prompt if the bot relies on them.");
     }
     var keys = anKeys.map(function (k) {
@@ -1937,7 +1934,7 @@
       // already had the Rezolv voicebot webhook too): keep one, never create twice.
       var vk = destPlatform === DASH2 && normPlatform(src) === DASH5 ? voicebotWebhookKey(url) : "";
       if (vk && out.events.some(function (o) { return voicebotWebhookKey(o.url) === vk; })) {
-        notes.push("Webhook '" + (w.name || "(unnamed)") + "': same address as another webhook after the change (" + url + ") — added once.");
+        notes.push("Webhook '" + (w.name || "(unnamed)") + "': same address as another webhook after the change (" + url + "), added once.");
         return;
       }
       out.events.push({ url: url, method: w.method || "POST", name: typeof w.name === "string" ? w.name : "", events: events });
@@ -1955,6 +1952,14 @@
       .filter(function (n) { return actualNames.indexOf(n) === -1; });
     return { ok: missing.length === 0, missing: missing,
       expectedCount: expected.length, actualCount: actualNames.length };
+  }
+  // A prompt with nothing to read in it: empty, only spaces / invisible
+  // characters, an empty editor ("<p></p>", "&nbsp;") or bare Markdown marks.
+  // Pasting one would CLEAR the bot's own prompt, so it counts as "none".
+  function blankPrompt(s) {
+    var t = String(s == null ? "" : s).replace(/<!--[\s\S]*?-->/g, " ").replace(/<[^>]*>/g, " ")
+      .replace(/&(nbsp|shy|zwnj|zwj|#160|#8203|#xa0|#x200b);/gi, " ");
+    return !/[^\s\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff#*_>~`\-+|=\\]/.test(t);
   }
   function verifyKeyTypes(expected, actualByName) {
     var wrong = [];
@@ -2000,7 +2005,7 @@
     mapKeyTypeDash5ToDash2: mapKeyTypeDash5ToDash2,
     enforceDash2AllEvents: enforceDash2AllEvents,
     verifyVariables: verifyVariables,
-    verifyKeyTypes: verifyKeyTypes,
+    verifyKeyTypes: verifyKeyTypes, blankPrompt: blankPrompt,
     isMagicPortZip: isMagicPortZip,
     // exposed for tests / tuning
     _extract: {

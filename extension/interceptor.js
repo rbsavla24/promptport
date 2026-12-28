@@ -338,7 +338,9 @@
 
   // ---- extension channel ----------------------------------------------------
   // Whichever of interceptor.js / bridge.js runs second finds the element, takes
-  // it out at once and says "pp-hello" on it. The first one, if no partner
+  // it out at once and says "pp-hello" on it. data-pp says who added it ("7i"
+  // this script, "7b" bridge.js; older builds: "1"): only the partner's is taken,
+  // so two copies of PromptPort never share a channel. The first one, if no partner
   // shows up in the same document_start batch, takes it out itself before the
   // first page script can run: a MutationObserver fires at the microtask
   // checkpoint the HTML parser performs before running each parser-inserted
@@ -351,7 +353,7 @@
       if (!de) return;
       var TAG = "promptport-bridge";
       for (var c = de.firstElementChild; c; c = c.nextElementSibling) {
-        if (c.localName === TAG && getAttr(c, "data-pp") === "1") { bridgeEl = c; break; }
+        if (c.localName === TAG && getAttr(c, "data-pp") === "7b") { bridgeEl = c; break; }
       }
       if (bridgeEl) {
         removeChildOf(de, bridgeEl);
@@ -360,7 +362,7 @@
       }
       // First of the two: leave it for bridge.js (same document_start batch).
       var el = createEl(document, TAG), mo = null, dropped = false;
-      setAttr(el, "data-pp", "1");
+      setAttr(el, "data-pp", "7i");
       bridgeEl = el;
       // One-shot: later triggers (timer, readystatechange) never touch the
       // element; parentNode is read through the saved native getter.
@@ -373,7 +375,10 @@
       };
       listenOn(el, "pp-hello", drop);
       appendChildTo(de, el);
-      try { if (MO) { mo = new MO(drop); moObserve(mo, document, { childList: true, subtree: true }); } } catch (e) {}
+      try { if (MO) { mo = new MO(function (recs) {
+        // another copy's element coming or going is not the page starting
+        for (var r = 0; r < recs.length; r++) for (var n = 0; n < recs[r].addedNodes.length; n++) if (recs[r].addedNodes[n].localName !== TAG) { drop(); return; }
+      }); moObserve(mo, document, { childList: true, subtree: true }); } } catch (e) {}
       setTimeout(drop, 0);
       listenOn(document, "readystatechange", drop, { once: true });
     } catch (e) {}

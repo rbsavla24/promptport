@@ -4,72 +4,108 @@
   <meta charset="utf-8" />
   <title>PromptPort</title>
   <style>
-    /* pencil-drawn-ui, PromptPort profile: same tokens as the panel */
-    :root { --ink:#1a1a1a; --graphite:#4d4d4d; --steel:#6e6e6e; --ash:#cfcfcf; --mist:#ececec; --white:#ffffff;
-      --rs-font:Verdana,Geneva,"DejaVu Sans",sans-serif; --rs-dur:.2s; --rs-ease:cubic-bezier(.22,.9,.3,1);
-      --fs-xs:11px; --fs-s:12px; --fs-m:13px; }
+    /* PromptPort redesign: same tokens as the dock and its cards */
+    :root { --green:#0B6B57; --ink:#17211E; --grey:#5B6763; --hair:#E3E8E6; --quiet:#F0F4F2; --track-off:#84918C; --white:#FFFFFF;
+      --rs-font:Verdana,Geneva,"DejaVu Sans",sans-serif; }
     * { box-sizing: border-box; }
-    body { width: 300px; margin: 0; font: var(--fs-m)/1.45 var(--rs-font); color: var(--ink); background: var(--white); }
-    header { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; border-bottom: 2px dashed var(--ash); font-weight: 700; font-size: 14px; }
-    header .ver { font-size: var(--fs-xs); font-weight: 400; color: var(--steel); }
-    header .main { margin-left: auto; display: flex; align-items: center; gap: 8px; }
-    .state { font-size: var(--fs-xs); font-weight: 700; letter-spacing: .06em; min-width: 26px; text-align: right; }
-    main { padding: 4px 14px 14px; }
-    .lb { font-size: var(--fs-xs); font-weight: 700; letter-spacing: .06em; color: var(--graphite); margin: 12px 0 2px; text-transform: uppercase; }
-    .row { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 2px dashed var(--ash); }
-    .row:last-of-type { border-bottom: none; }
-    .row.sub { padding-left: 14px; }
-    .row label { flex: 1; cursor: pointer; font-weight: 700; font-size: 12.5px; }
-    .row small { display: block; font-weight: 400; font-size: var(--fs-xs); color: var(--graphite); margin-top: 1px; }
-    .off-note, .hint { font-size: var(--fs-s); color: var(--graphite); line-height: 1.5; margin: 12px 0 0; }
-    .hint { font-size: var(--fs-xs); border-top: 2px dashed var(--ash); padding-top: 10px; }
-    /* switch */
-    .sw { flex: none; position: relative; width: 44px; height: 24px; border: 2px solid var(--ink); border-radius: 14px; background: var(--white);
-      cursor: pointer; padding: 0; box-shadow: 2px 2px 0 var(--ink); transition: background var(--rs-dur) var(--rs-ease); }
-    .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--ink);
-      transition: left var(--rs-dur) var(--rs-ease), background var(--rs-dur) var(--rs-ease); }
-    .sw[aria-checked="true"] { background: var(--ink); }
-    .sw[aria-checked="true"]::after { left: 22px; background: var(--white); }
-    .sw:active { transform: translate(2px,2px); box-shadow: 0 0 0 var(--ink); }
-    .sw:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
-    .sw.big { width: 52px; height: 28px; border-radius: 16px; }
-    .sw.big::after { width: 20px; height: 20px; }
-    .sw.big[aria-checked="true"]::after { left: 26px; }
+    body { width: 380px; margin: 0; padding: 20px; font: 14px/20px var(--rs-font); color: var(--ink); background: #F3F5F4; text-wrap: pretty; }
+    .card { width: 340px; padding: 20px; background: var(--white); border: 1px solid var(--hair); border-radius: 16px; box-shadow: 0 16px 56px rgba(23,33,30,.13); }
+    header { height: 32px; margin-bottom: 12px; display: flex; align-items: center; gap: 8px; }
+    h1 { flex: none; min-width: 0; margin: 0; display: flex; align-items: center; gap: 8px; font-size: 17px; line-height: 24px; font-weight: 600; }
+    h1 svg { flex: none; color: var(--green); }
+    .ver { flex: 1; min-width: 0; font-size: 13px; line-height: 18px; color: var(--grey); white-space: nowrap; }
+    .rule { height: 1px; background: var(--hair); }
+    .lb { margin: 12px 0 6px; font-size: 13px; line-height: 18px; font-weight: 600; color: var(--grey); }
+    /* a switch is the whole row: icon, name, track */
+    .sw { font: inherit; color: var(--ink); border: 0; background: transparent; cursor: pointer; display: flex; align-items: center; text-align: left;
+      transition: background-color .15s, transform .12s; }
+    .sw:hover { background: var(--quiet); }
+    .sw:active { transform: scale(.95); }
+    .sw:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+    .sw:disabled { color: var(--ink); cursor: default; background: transparent; transform: none; }
+    .sw.row { width: calc(100% + 16px); height: 36px; margin: 0 -8px; padding: 0 8px; border-radius: 10px; gap: 10px; }
+    .sw.row.sub { padding-left: 36px; }
+    .sw.main { flex: none; height: 32px; margin-right: -8px; padding: 0 8px; border-radius: 8px; gap: 8px; }
+    .sw svg { flex: none; }
+    .nm { flex: 1; min-width: 0; white-space: nowrap; }
+    .part { flex: none; font-size: 13px; line-height: 18px; color: var(--grey); white-space: nowrap; }
+    .state { font-size: 13px; line-height: 18px; font-weight: 600; }
+    .tk { flex: none; width: 36px; height: 20px; padding: 2px; border-radius: 10px; background: var(--track-off); transition: background-color .16s; }
+    .tk::after { content: ""; display: block; width: 16px; height: 16px; border-radius: 8px; background: var(--white); transition: transform .16s; }
+    .sw[aria-checked="true"] .tk { background: var(--green); }
+    .sw[aria-checked="true"] .tk::after { transform: translateX(16px); }
+    .off-note { padding-top: 12px; color: var(--grey); }
+    .off-note p { margin: 0; }
+    .off-note p + p { margin-top: 12px; }
+    .newer { margin: 12px 0 0; font-size: 13px; line-height: 18px; color: var(--grey); }
+    /* the board's gentle icon pulse, neighbours out of step */
+    .idle { transform-origin: center; animation: pp-idle 1.8s ease-in-out infinite; }
+    #sw-all > .idle, #sw-audio > .idle { animation-delay: .25s; }
+    #sw-prompt > .idle { animation-delay: .5s; }
+    #sw-keys > .idle { animation-delay: .75s; }
+    @keyframes pp-idle { 50% { transform: scale(1.22); } }
     [hidden] { display: none !important; }
-    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-    @media (prefers-reduced-motion:reduce) { *, *::after { transition: none !important; } }
+    .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+    @media (prefers-reduced-motion:reduce) { *, *::after { animation: none !important; transition: none !important; } .sw:active { transform: none; } }
     @media (forced-colors:active) {
-      .sw { forced-color-adjust: none; background: Canvas; border-color: CanvasText; box-shadow: none; }
-      .sw::after { background: CanvasText; }
-      .sw[aria-checked="true"] { background: Highlight; border-color: Highlight; }
-      .sw[aria-checked="true"]::after { background: HighlightText; }
-      .sw:focus-visible { outline-color: CanvasText; }
+      .rule { background: CanvasText; }
+      .card { border-color: CanvasText; }
+      .sw:hover { outline: 1px solid CanvasText; }
+      .sw:focus-visible { outline: 2px solid Highlight; }
+      .tk { forced-color-adjust: none; background: Canvas; border: 1px solid CanvasText; padding: 1px; }
+      .tk::after { background: CanvasText; }
+      .sw[aria-checked="true"] .tk { background: Highlight; border-color: Highlight; }
+      .sw[aria-checked="true"] .tk::after { background: HighlightText; }
+      .sw:disabled .tk { border-color: GrayText; }
     }
   </style>
 </head>
 <body>
+  <section class="card" aria-label="PromptPort">
   <header>
-    <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M9 1l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="#ececec" stroke="#1a1a1a" stroke-width="1.4" stroke-linejoin="round"/></svg>
-    PromptPort <span class="ver" id="ver"></span>
-    <span class="main">
-      <span class="state" id="state" aria-hidden="true">OFF</span>
-      <button class="sw big" id="sw-on" role="switch" aria-checked="false" aria-label="PromptPort"></button>
-    </span>
+    <h1><svg class="idle" aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l1.8 4.7 4.7 1.8-4.7 1.8L12 17l-1.8-4.7-4.7-1.8 4.7-1.8zM18.5 16l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg>PromptPort</h1>
+    <span class="ver" id="ver"></span>
+    <button type="button" class="sw main" id="sw-on" role="switch" aria-checked="false" aria-label="PromptPort"><span class="state" id="state" aria-hidden="true">OFF</span><span class="tk" aria-hidden="true"></span></button>
   </header>
+  <div class="rule"></div>
   <main>
     <div class="sr-only" id="live" role="status" aria-live="polite"></div>
-    <p class="off-note" id="off">PromptPort is off. Nothing shows on any page.<br><br>Turn it on, then open a bot page: the PromptPort button appears at the bottom right.</p>
+    <div class="off-note" id="off"><p>PromptPort is off. Nothing shows on any page.</p><p>Turn it on, then open a bot page: the PromptPort dock appears at the right edge.</p></div>
+    <p class="newer" id="newer" hidden>A newer PromptPort is in use on this page.</p>
     <div id="tools" hidden aria-busy="true">
       <div class="lb">Bots</div>
-      <div class="row"><label for="sw-all"><span id="t-all">Everything</span><small id="d-all">All three bot tools</small></label><button class="sw" id="sw-all" role="switch" aria-checked="false" aria-labelledby="t-all" aria-describedby="d-all"></button></div>
-      <div class="row sub"><label for="sw-prompt"><span id="t-prompt">Main Prompt</span><small id="d-prompt">Download, import, find</small></label><button class="sw" id="sw-prompt" role="switch" aria-checked="false" aria-labelledby="t-prompt" aria-describedby="d-prompt"></button></div>
-      <div class="row sub"><label for="sw-keys"><span id="t-keys">Post Call Analysis</span><small id="d-keys">Export and import analysis keys</small></label><button class="sw" id="sw-keys" role="switch" aria-checked="false" aria-labelledby="t-keys" aria-describedby="d-keys"></button></div>
-      <div class="row sub"><label for="sw-magic"><span id="t-magic">Magic Port</span><small id="d-magic">Copy a whole bot to another bot</small></label><button class="sw" id="sw-magic" role="switch" aria-checked="false" aria-labelledby="t-magic" aria-describedby="d-magic"></button></div>
+      <button type="button" class="sw row" id="sw-all" role="switch" aria-checked="false" aria-labelledby="t-all" aria-describedby="d-all">
+        <svg class="idle" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4"/></svg>
+        <span class="nm" id="t-all">Everything</span><span class="sr-only" id="d-all">All three bot tools</span><span class="tk" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="sw row sub" id="sw-prompt" role="switch" aria-checked="false" aria-labelledby="t-prompt" aria-describedby="d-prompt">
+        <svg class="idle" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h7l4 4v12H7zM14 4v4h4M9.5 12.5h5M9.5 16h5"/></svg>
+        <span class="nm" id="t-prompt">Main Prompt</span><span class="tk" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="sw row sub" id="sw-keys" role="switch" aria-checked="false" aria-labelledby="t-keys" aria-describedby="d-keys">
+        <svg class="idle" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19h14M8 16v-4M12 16V8M16 16v-6"/></svg>
+        <span class="nm" id="t-keys">Post Call Analysis</span><span class="tk" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="sw row sub" id="sw-magic" role="switch" aria-checked="false" aria-labelledby="t-magic" aria-describedby="d-magic">
+        <svg class="idle" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l1.8 4.7 4.7 1.8-4.7 1.8L12 17l-1.8-4.7-4.7-1.8 4.7-1.8zM18.5 16l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg>
+        <span class="nm" id="t-magic">Magic Port</span><span class="tk" aria-hidden="true"></span>
+      </button>
       <div class="lb">Audio file</div>
-      <div class="row"><label for="sw-audio"><span id="t-audio">Call recording</span><small id="d-audio">Download button on calls</small></label><button class="sw" id="sw-audio" role="switch" aria-checked="false" aria-labelledby="t-audio" aria-describedby="d-audio"></button></div>
-      <p class="hint" id="hint">Changes apply right away to all open tabs.</p>
+      <button type="button" class="sw row" id="sw-audio" role="switch" aria-checked="false" aria-labelledby="t-audio" aria-describedby="d-audio">
+        <svg class="idle" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5a2.5 2.5 0 0 1 2.5 2.5v4.5a2.5 2.5 0 0 1-5 0V7A2.5 2.5 0 0 1 12 4.5zM7 11.5a5 5 0 0 0 10 0M12 16.5v3"/></svg>
+        <span class="nm" id="t-audio">Call recording</span><span class="tk" aria-hidden="true"></span>
+      </button>
+      <!-- per-tool descriptions and the hint: the design shows no sub-lines, so they are for screen readers only -->
+      <div class="sr-only">
+        <span id="d-prompt">Download, import, find</span>
+        <span id="d-keys">Export and import analysis keys</span>
+        <span id="d-magic">Copy a whole bot to another bot</span>
+        <span id="d-audio">Download button on calls</span>
+        <p id="hint">Changes apply right away to all open tabs.</p>
+      </div>
     </div>
   </main>
+  </section>
   <script src="settings.js"></script>
   <script src="popup.js"></script>
 </body>

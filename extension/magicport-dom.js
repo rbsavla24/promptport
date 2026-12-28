@@ -27,25 +27,13 @@
   function sleep(ms) {
     // Background tabs stretch setTimeout to 1 s+ (and to 1 min after 5 min),
     // which made an import look paused until the tab came back to front.
-    // In a hidden tab, short waits run on MessageChannel ticks, which Chrome
-    // does not throttle; a visible tab keeps the plain timer.
+    // In a hidden tab, short waits are timed by the background worker, which
+    // Chrome does not throttle; a visible tab keeps the plain timer.
     ms = Math.max(0, +ms || 0);
     var hidden = false;
     try { hidden = document.visibilityState === "hidden"; } catch (e) {}
-    if (!hidden || ms > 5000 || typeof MessageChannel !== "function") return new Promise(function (r) { setTimeout(r, ms); });
-    if (typeof window.PPHiddenSleep === "function") return window.PPHiddenSleep(ms);   // v6.1: timed by the background worker
-    return new Promise(function (r) {
-      var end = Date.now() + ms, ch = new MessageChannel();
-      ch.port1.onmessage = function () {
-        var vis = false;
-        try { vis = document.visibilityState !== "hidden"; } catch (e) {}
-        var left = end - Date.now();
-        if (left <= 0) { ch.port1.close(); r(); return; }
-        if (vis) { ch.port1.close(); setTimeout(r, left); return; }
-        ch.port2.postMessage(0);
-      };
-      ch.port2.postMessage(0);
-    });
+    if (!hidden || ms > 5000 || typeof window.PPHiddenSleep !== "function") return new Promise(function (r) { setTimeout(r, ms); });
+    return window.PPHiddenSleep(ms);   // host.js, v6.1: timed by the background worker
   }
 
   function visible(el) {
@@ -87,7 +75,7 @@
   // Full pointer+mouse press sequence. This is what opens React/Radix custom
   // dropdowns (and selects an option in a non-modal single-select).
   function pressSequence(target) {
-    if (!target) return false;
+    if (!target || refused(target)) return false;
     var PE = window.PointerEvent || MouseEvent;
     fire(target, "pointerdown", PE, { pointerId: 1, button: 0, isPrimary: true });
     fire(target, "mousedown", MouseEvent, { button: 0 });
@@ -98,7 +86,7 @@
   }
 
   function keyPress(el, key, keyCode) {
-    if (!el) return;
+    if (!el || refused(el)) return;
     var init = { key: key, code: key, keyCode: keyCode || 0, which: keyCode || 0, bubbles: true, cancelable: true, composed: true };
     el.dispatchEvent(new KeyboardEvent("keydown", init));
     el.dispatchEvent(new KeyboardEvent("keyup", init));
@@ -108,7 +96,7 @@
   // ---- inputs -------------------------------------------------------------
   // Write a value into a React-controlled <input>/<textarea> so React sees it.
   function setReactInput(el, value) {
-    if (!el) return false;
+    if (!el || refused(el)) return false;
     try {
       var proto = Object.getPrototypeOf(el);
       var desc = Object.getOwnPropertyDescriptor(proto, "value");
@@ -122,7 +110,7 @@
   // ---- dropdowns ----------------------------------------------------------
   // Open a custom dropdown by its trigger element.
   function openDropdown(trigger) {
-    if (!trigger) return false;
+    if (!trigger || refused(trigger)) return false;
     try { trigger.focus(); } catch (e) {}
     return pressSequence(trigger);
   }
@@ -222,7 +210,7 @@
   // So: bare-click first; if the option is still showing, fall back to a press.
   function selectSingleOption(text) {
     var opt = findOption(text);
-    if (!opt) return false;
+    if (!opt || refused(opt)) return false;
     clickEl(opt);
     var still = findOption(text);
     if (still && visible(still)) pressSequence(still);
@@ -412,7 +400,7 @@
   }
 
   // ---- buttons / save -----------------------------------------------------
-  function clickEl(el) { if (!el) return false; try { el.click(); return true; } catch (e) { return false; } }
+  function clickEl(el) { if (!el || refused(el)) return false; try { el.click(); return true; } catch (e) { return false; } }
 
   function buttonsByText(text) {
     var want = norm(text);
@@ -428,8 +416,7 @@
   function clickButtonByText(text) {
     var b = buttonsByText(text)[0];
     if (!b) return false;
-    pressSequence(b);
-    return true;
+    return pressSequence(b);
   }
 
   // The CORRECT Save for a section: the visible "Save" whose sibling-button
@@ -785,6 +772,13 @@
     })[0] || null : null;
   }
   function v2Options(lb) { return lb ? [].slice.call(lb.querySelectorAll('[role="option"]')) : []; }
+  // The page shows another bot or the sign-in page (a run replaces isAuthRedirect
+  // on the shared object to say so): nothing is pressed there.
+  function pageLeft() { try { return !!window.MagicPortDom.isAuthRedirect(); } catch (e) { return false; } }
+  // Every press and every typed value asks this first. Opening a section or a tab changes nothing, so that is let through.
+  function refused(el) {
+    return pageLeft() && !(el && el.closest && el.closest("[role='tab'], nav, a, [data-outline-item]"));
+  }
   // Pick an option by exact text (or by a matcher fn(optionText, li)).
   // opts.force: pick even if the value already reads `want`. Returns
   // { ok, value, offered[], why? }.
@@ -799,6 +793,7 @@
     function took(b) { var now = v2ComboValue(b); return !isText || match(now) || v2ValueHas(now, want); }
     var offered = [], opened = false, listSeen = false, pre = null;
     for (var a = 0; a < 3; a++) {
+      if (pageLeft()) return { ok: false, value: "", offered: offered, why: "the page was left" };
       btn = cur();
       if (v2Disabled(btn)) return { ok: false, value: v2ComboValue(btn), offered: offered, why: "the dropdown is disabled" };
       if (!v2Expanded(btn)) {
@@ -840,6 +835,7 @@
         await v2CloseCombo(cur());
         return { ok: false, value: v2ComboValue(cur()), offered: offered, why: pick ? "the option is disabled" : "not offered" };
       }
+      if (pageLeft()) return { ok: false, value: "", offered: offered, why: "the page was left" };
       clickEl(pick);
       // poll for the choice to land (was a fixed 300 ms)
       for (var w1 = 0, t1 = Date.now() + 300; Date.now() < t1 && !(took(cur()) && !v2Expanded(cur())); w1++) await sleep(25);
@@ -884,6 +880,7 @@
     if (!sw) return false;
     for (var a = 0; a < 3; a++) {
       if ((sw.getAttribute("aria-checked") === "true") === !!on) return true;
+      if (pageLeft()) return false;
       if (a === 0) clickEl(sw); else pressSequence(sw);
       for (var t = Date.now() + 250; Date.now() < t && (sw.getAttribute("aria-checked") === "true") !== !!on; ) await sleep(25);
       // a switch that flips at once and is then rolled back by the app: look again
@@ -945,7 +942,10 @@
   //   unconfirmed — neither within the time budget
   // A Save already IN FLIGHT (disabled / "Saving…" with no "Fix N fields") is
   // not pressed again and not "blocked": its outcome is awaited like our own.
-  async function v2SaveAll(timeoutMs) {
+  // stop: true once the page shows another bot; Save is then not pressed any more.
+  async function v2SaveAll(timeoutMs, stop) {
+    stop = stop || pageLeft;
+    if (stop()) return { state: "failed", text: "the page was left before the Save" };
     var bar = v2SaveBar();
     if (!bar) return { state: "none", text: "" };
     var deadline = Date.now() + (timeoutMs || 15000);
@@ -984,6 +984,7 @@
       var busy = saveInFlight();
       if (surelyBusy(b2)) busySeen = true;
       if (!clicked) {
+        if (stop()) return { state: "failed", text: "the page was left before the Save" };
         // Someone else's save was running: once it ends and the bar is still
         // there (no toast told us anything), press Save ourselves.
         if (enabled(sb) && !busy) {

@@ -4,7 +4,6 @@
  * - Listens for assistant JSON captured by interceptor.js (MAIN world).
  * - Injects a floating "⬇ Export MD" button + a preview panel.
  * - Builds 5 markdown files, zips them (zip.js), and downloads the ZIP.
- * - Responds to the toolbar popup (chrome.runtime messages).
  */
 (function () {
   "use strict";
@@ -16,7 +15,6 @@
                               // URL-based filtering, e.g. assistant-level tools)
   var _lastBackup = null;     // { when, sections, matched, importedKeys } — pre-import snapshot for Undo
 
-  var PP_DEBUG = false;       // true = log names / prompt excerpts to the page console (off: never in a build)
   var opGen = 0;              // bumped each openPanel/refresh; stale chains bail
   var opLock = Promise.resolve(); // serialize collect/copy ops (no concurrent copy listeners)
   function runExclusive(fn) {
@@ -33,36 +31,49 @@
   // "import", "replace". ppLock(kind) → true when taken (re-entrant for the
   // same kind, so a job's inner steps can take it again), false while another
   // kind holds it. Every ppLock that returned true needs one ppUnlock(kind).
+  // quiet: nothing is written yet (an import file is only being read), so the
+  // takeover, whose words say "writing", stays away; the dock's ring still shows.
   var _ppBusy = null;   // { kind, n }
   function ppBusy() { return _ppBusy ? _ppBusy.kind : null; }
-  function ppLock(kind) {
+  function ppLock(kind, quiet) {
     kind = String(kind || "busy");
     if (_ppBusy && _ppBusy.kind !== kind) return false;
     if (_ppBusy) _ppBusy.n++; else _ppBusy = { kind: kind, n: 1 };
+    // Find's trip to the Prompt section holds the "export" lock: it is Find's job on the dock.
+    try { if (_ppBusy.n === 1 && kind === "export" && UI.card && currentTab === "find") _ppBusy.tool = "find"; } catch (e) {}
     ppPaintBusy();
+    try { if (_ppBusy.n === 1 && !quiet) ppTakeover.lock(kind); } catch (e) {}
     return true;
   }
   function ppUnlock(kind) {
     if (!_ppBusy || (kind && _ppBusy.kind !== String(kind))) return;
     if (--_ppBusy.n <= 0) _ppBusy = null;
     ppPaintBusy();
+    try { if (!_ppBusy) ppPreviewTk(0); } catch (e) {}
+  }
+  // Refresh preview reads the page without taking the lock; the takeover shows
+  // for it too. n: +1 a preview starts, -1 it ended, 0 the lock was released.
+  var _prevTk = 0;
+  function ppPreviewTk(n) {
+    _prevTk = Math.max(0, _prevTk + n);
+    if (_ppBusy) return;                     // the running job's own takeover stays
+    if (!_prevTk) ppTakeover.stop();
+    else if (n >= 0) ppTakeover.lock("export", "PromptPort is reading this bot");
   }
   function ppBusyText() {
     var k = ppBusy();
-    return k === "migrate" ? "A Magic Port migration is running — wait for it to finish."
-      : k === "export" ? "PromptPort is reading this bot — wait for it to finish."
-      : k === "import" ? "An import is writing to this page — wait for it to finish."
-      : k === "replace" ? "Replace is writing to this page — wait for it to finish."
-      : "PromptPort is busy — wait for the current job to finish.";
+    return k === "migrate" ? "A Magic Port migration is running. Wait for it to finish."
+      : k === "export" ? "PromptPort is reading this bot. Wait for it to finish."
+      : k === "import" ? "An import is writing to this page. Wait for it to finish."
+      : k === "replace" ? "Replace is writing to this page. Wait for it to finish."
+      : "PromptPort is busy. Wait for the current job to finish.";
   }
   // While busy, the controls that would start another job look and act disabled:
-  // the export tiles, Refresh preview, the import drop zone, Replace all, Undo import.
-  function ppBusyTarget(b) {
-    if (!b || !b.matches) return false;
-    if (b.matches(".rs-cta,.rs-dropzone")) return true;
-    var t = String(b.textContent || "").replace(/\s+/g, " ").trim();
-    return /^(Replace all|Undo import|Undo anyway|Confirm import|Continue|↻ Refresh preview)$/.test(t);
-  }
+  // the export tiles, Refresh preview, the import drop zone, Confirm import, Undo import,
+  // Migrate, Replace all, its Replace, Save on page and Undo replace.
+  // Each is marked data-pp-job where it is built (ppJob).
+  function ppJob(b) { b.setAttribute("data-pp-job", "1"); return b; }
+  function ppBusyTarget(b) { return !!(b && b.hasAttribute && b.hasAttribute("data-pp-job")); }
   function ppPaintBusy() {
     try {
       if (typeof UI === "undefined" || !UI || !UI.root) return;
@@ -72,21 +83,24 @@
         if (on && !marked && ppBusyTarget(b)) {
           // A focused control is only aria-disabled (the click blocker still
           // stops it): disabling it would drop keyboard focus to the page.
-          var focused = UI.root.activeElement === b;
-          b.setAttribute("data-pp-busy", b.disabled ? "d" : (focused ? "a" : ""));
+          // One its own screen had greyed that way already (a tile that is off,
+          // Migrate before its tick) is left as it is: "k".
+          var focused = UI.root.activeElement === b, grey = b.getAttribute("aria-disabled") === "true";
+          b.setAttribute("data-pp-busy", b.disabled ? "d" : (focused ? (grey ? "k" : "a") : ""));
+          if (!b.disabled) { b._ppTitle = b.title; b.title = BUSY_MSG; }   // why it is off, on hover
           if (focused) b.setAttribute("aria-disabled", "true"); else b.disabled = true;
-          b.classList.add("rs-busy-off");
         } else if (!on && marked) {
           // Re-enable only what the lock disabled; a control its own screen
           // disabled stays as that screen left it.
           var how = b.getAttribute("data-pp-busy");
           if (how === "") b.disabled = false;
           else if (how === "a") b.removeAttribute("aria-disabled");
+          if (how !== "d" && b.title === BUSY_MSG) b.title = b._ppTitle || "";   // (not if the screen gave it a new one)
           b.removeAttribute("data-pp-busy");
-          b.classList.remove("rs-busy-off");
         }
       });
     } catch (e) {}
+    try { dockSync(); } catch (e) {}
   }
 
   // 2-field dashboard: the bot's gateway API responses, newest per URL, as
@@ -371,7 +385,6 @@
       if (dt && dt.length > 3 && !(brand && new RegExp("^" + brand, "i").test(dt)) && !/voice assistants for business/i.test(dt)) chosen = dt;
     }
 
-    if (PP_DEBUG) try { console.log("[PromptPort] chosen name:", chosen); } catch (e) {}
     return chosen;
   }
 
@@ -394,7 +407,6 @@
 
   function zipFilename() {
     var name = nameFromUI() || assistantName();
-    if (PP_DEBUG) try { console.log("%c[PromptPort] zip filename:", "color:#4f46e5", fileBase(name) + ".zip"); } catch (e) {}
     return fileBase(name) + ".zip";
   }
 
@@ -693,25 +705,13 @@
   function sleep(ms) {
     // Background tabs stretch setTimeout to 1 s+ (and to 1 min after 5 min),
     // which made an import look paused until the tab came back to front.
-    // In a hidden tab, short waits run on MessageChannel ticks, which Chrome
-    // does not throttle; a visible tab keeps the plain timer.
+    // In a hidden tab, short waits are timed by the background worker, which
+    // Chrome does not throttle; a visible tab keeps the plain timer.
     ms = Math.max(0, +ms || 0);
     var hidden = false;
     try { hidden = document.visibilityState === "hidden"; } catch (e) {}
-    if (!hidden || ms > 5000 || typeof MessageChannel !== "function") return new Promise(function (r) { setTimeout(r, ms); });
-    if (typeof window.PPHiddenSleep === "function") return window.PPHiddenSleep(ms);   // v6.1: timed by the background worker
-    return new Promise(function (r) {
-      var end = Date.now() + ms, ch = new MessageChannel();
-      ch.port1.onmessage = function () {
-        var vis = false;
-        try { vis = document.visibilityState !== "hidden"; } catch (e) {}
-        var left = end - Date.now();
-        if (left <= 0) { ch.port1.close(); r(); return; }
-        if (vis) { ch.port1.close(); setTimeout(r, left); return; }
-        ch.port2.postMessage(0);
-      };
-      ch.port2.postMessage(0);
-    });
+    if (!hidden || ms > 5000 || typeof window.PPHiddenSleep !== "function") return new Promise(function (r) { setTimeout(r, ms); });
+    return window.PPHiddenSleep(ms);   // host.js, v6.1: timed by the background worker
   }
 
   // Captured API data used ONLY when a bucket's editor isn't on the page at
@@ -787,11 +787,6 @@
           if (md) source = "ui";
         } else {
           var cap = await copyEditor(el);
-          if (PP_DEBUG) try {
-            console.log("%c[PromptPort] " + m.title, "color:#4f46e5;font-weight:bold");
-            console.log("  html:", (cap.html || "(none)").slice(0, 400));
-            console.log("  text:", (cap.text || "(none)").slice(0, 400));
-          } catch (e) {}
           if (cap.html) { md = memoMarkdown(m.key, cap.html, { html: true }); source = "ui"; html = cap.html; }
           else if (cap.text) { md = memoMarkdown(m.key, cap.text, { text: true }); source = "ui"; }
           partial = !!cap.partial;
@@ -986,9 +981,9 @@
     var fname = mpZipName();
     saveZip(r.files, fname);
     var n = (r.config.data.variables || []).length;
-    toast("Magic Port ZIP downloaded — " + n + " variables + configs" +
+    toast("Magic Port ZIP downloaded: " + n + " variables + configs" +
       (r.config.containsCredentials ? " (contains credentials)" : ""));
-    _lastDl = "Magic Port ZIP downloaded."; setLinks(true);
+    _lastDl = "Magic Port ZIP downloaded.";
     return true;
   }
 
@@ -999,7 +994,7 @@
   function mpFailText(reason) {
     reason = String(reason || "");
     if (!reason || /captured|no source data|couldn't read this bot|couldn't be read/i.test(reason)) return MP_RELOAD_TEXT;
-    reason = reason.replace(/2-field dashboard/gi, "this dashboard").replace(/2-field /gi, "").replace(/[.\s]+$/, "");
+    reason = reason.replace(/2-field dashboard/gi, "this dashboard").replace(/2-field /gi, "").replace(/\. Reload the page and try again\.?$/, "").replace(/[.\s]+$/, "");
     return "Magic Port: " + reason + ". Reload the page (Ctrl+R / Cmd+R), wait until it has fully loaded, then try Magic Port again.";
   }
   // A Magic Port export error: stays on screen until dismissed or the next
@@ -1314,7 +1309,7 @@
     var tour;
     try { tour = await d2Tour(onStep, !hasPrompt); }
     catch (e) { tour = { ok: false, reason: String((e && e.message) || e) }; }
-    if (mpCancelled()) { toast("Magic Port cancelled — nothing was downloaded.", null, "info"); return false; }
+    if (mpCancelled()) { toast("Magic Port cancelled. Nothing was downloaded.", null, "info"); return false; }
     if (!tour.ok) { mpError(mpFailText(tour.reason || "the tabs couldn't be opened")); return false; }
     if (tour.sections && tour.sections.some(function (x) { return x && x.text && x.text.trim(); })) sections = tour.sections;
     else if (!hasPrompt) {
@@ -1324,7 +1319,7 @@
     }
     if (onStep) onStep("collecting");
     var answered = await d2AskGateway(2500);
-    if (mpCancelled()) { toast("Magic Port cancelled — nothing was downloaded.", null, "info"); return false; }
+    if (mpCancelled()) { toast("Magic Port cancelled. Nothing was downloaded.", null, "info"); return false; }
     resetIfNavigated();
     var promptFiles = magicPortPromptFiles(sections || []);
     var built;
@@ -1346,12 +1341,12 @@
     var fname = mpZipName();
     saveZip(window.MagicPort.buildZipFiles(built.config, promptFiles), fname);
     var n = ((built.config.data || {}).variables || []).length;
-    var msg = "Magic Port ZIP downloaded — " + n + " variables + configs" +
+    var msg = "Magic Port ZIP downloaded: " + n + " variables + configs" +
       (built.config.containsCredentials ? " (contains credentials)" : "");
-    if (tour.missed.length) msg += ". Couldn't open: " + tour.missed.join(", ") + " — check those parts after importing";
+    if (tour.missed.length) msg += ". Couldn't open: " + tour.missed.join(", ") + " (check those parts after importing)";
     if (!tour.returnedTo && tour.start) msg += ". Couldn't return to " + tour.start;
     toast(msg);
-    _lastDl = "Magic Port ZIP downloaded."; setLinks(true);
+    _lastDl = "Magic Port ZIP downloaded.";
     return true;
   }
 
@@ -1407,7 +1402,7 @@
     }
     return false;
   }
-  var RINGG_NO_PROMPT = "Couldn't open the Prompt section — open it on the page, then try again.";
+  var RINGG_NO_PROMPT = "Couldn't open the Prompt section. Open it on the page, then try again.";
   // The two fields as the page names them (POC: "Opening line" / "Persona
   // prompt"); file names stay "First message.md" / "Main Prompt.md" everywhere.
   function tFM() { return isPoc() ? "Opening line" : "First Message"; }
@@ -1861,7 +1856,7 @@
     // download goes ahead, but never silently — say which, after its own toast.
     var cut = secs.filter(function (s) { return s && (s.partial || s.short); }).map(function (s) { return s.title || s.key; });
     if (cut.length) setTimeout(function () {
-      toast("Check " + cut.join(", ") + " in the download: the copy came back shorter than the field on the page — it may be cut off. Export again to be sure.", null, "info");
+      toast("Check " + cut.join(", ") + " in the download: the copy came back shorter than the field on the page, so it may be cut off. Export again to be sure.", null, "info");
     }, 1800);
     if (format === "magic") {
       return downloadMagicPort(secs);
@@ -1870,29 +1865,29 @@
     // don't download a ZIP of empty placeholder files.
     if (!secs.some(function (s) { return s && s.text && String(s.text).trim(); })) {
       toast(isTwoField() && d2NewUi()
-        ? "Nothing to export — couldn't read the Prompt section. Open it, wait for it to load, then try again."
+        ? "Nothing to export: couldn't read the Prompt section. Open it, wait for it to load, then try again."
         : NOTHING_TO_EXPORT, null, "info");
       return false;
     }
     if (format === "two") {
       downloadZipTwo(secs);
-      toast("2-bucket ZIP downloaded — " + tFM() + " + " + tMP());
-      _lastDl = "2-bucket ZIP downloaded."; setLinks(true);
+      toast("2-bucket ZIP downloaded: " + tFM() + " + " + tMP());
+      _lastDl = "2-bucket ZIP downloaded.";
       return true;
     }
     if (isTwoField()) {
       var five = twoFieldFiveSections(secs);
       if (!five) {
         var why = splitMainPrompt(((secs.filter(function (s) { return s.key === "main-prompt"; })[0]) || {}).text || "").reason;
-        toast("Can't split into 5 buckets — " + why + " Use Download 2 Buckets.");
+        toast("Can't split into 5 buckets: " + why + " Use 2-bucket ZIP.");
         return false;
       }
       secs = five;
     }
     var ready = secs.filter(function (s) { return s.text && s.text.trim(); }).length;
     downloadZip(secs);
-    toast("5-bucket ZIP downloaded — " + ready + " of 5 sections had content");
-    _lastDl = "5-bucket ZIP downloaded."; setLinks(true);
+    toast("5-bucket ZIP downloaded: " + ready + " of 5 sections had content");
+    _lastDl = "5-bucket ZIP downloaded.";
     return true;
   }
 
@@ -2043,10 +2038,6 @@
     return root.innerHTML;
   }
 
-  function mdToHtml(md) {
-    return sanitizeHtml(renderMarkdown(md)); // never paste unsanitized HTML into the page
-  }
-
   // A bare variable token in the exported markdown, in any of the 3 Dash5 forms:
   //   @{{customer_name}}   custom variable
   //   @((greetings.date))  platform variable
@@ -2107,8 +2098,16 @@
   // "[END CALL]" / "[END CALL — no query check]", never "[[END CALL]]".
   var END_CALL_REF_RE = /(\\?\[)?(?<![A-Za-z0-9_])@(?:\|\||\\\|\\\|)[ \t]*end(?:[ \t_-]|\\_)*call[ \t]*(?:\|\||\\\|\\\|)/gi;
   function endCallText(all, open) { return open ? open + "END CALL" : "[END CALL]"; }
+  // v7.1.9: the same call typed by hand, "[END_CALL]" (also "[end-call]",
+  // "[END\_CALL]", "[END_CALL — note]"). Rezolv ends the call only on "[END CALL]",
+  // so it is rewritten too, in code as well: the bot copies the token as it reads it.
+  var END_CALL_TYPED_RE = /(\\?\[)[ \t]*end(?:_|-|\\_|\\-)+call(?![A-Za-z0-9_])/gi;
+  // v7.1.10: "[END]", "[END — note]" and "[END, note]" too (capitals only; not a link, not "[END OF …]").
+  var END_TYPED_RE = /(\\?\[)[ \t]*END(?=[ \t]*(?:\\?\](?!\()|[—–,:;]|-[ \t]))/g;
+  function endCallTypedN(md) { var t = String(md == null ? "" : md); return (t.match(END_CALL_TYPED_RE) || []).length + (t.match(END_TYPED_RE) || []).length; }
+  function endCallTyped(s) { return s.replace(END_CALL_TYPED_RE, "$1END CALL").replace(END_TYPED_RE, "$1END CALL"); }
   function endCallRefsMd(md) {
-    var s = String(md == null ? "" : md);
+    var s = endCallTyped(String(md == null ? "" : md));
     if (!/end/i.test(s) || s.indexOf("@") === -1) return s;
     var inFence = fenceTracker();
     return s.split("\n").map(function (line) {
@@ -2459,7 +2458,7 @@
       });
     });
     Object.keys(all).forEach(function (id) { if (all[id].length > 1) out.push(all[id].map(function (n) { return "“" + n + "”"; }).join(" and ") + " → " + id); });
-    return out.length ? "Different API names became the same chip (this dashboard stores names in snake_case) — check they are the same API: " + out.join("; ") + "." : "";
+    return out.length ? "Different API names became the same chip (this dashboard stores names in snake_case). Check they are the same API: " + out.join("; ") + "." : "";
   }
 
   function mdToHydratedHtml(md) {
@@ -2778,10 +2777,17 @@
         } catch (e) {}
       }
       var MAX = 4, attempt = 0;
+      // popts.stop: true once the page shows another bot (this editor may hold its text now)
+      function halted() {
+        if (!(popts && popts.stop && popts.stop())) return false;
+        _pasteWhy = PP_MOVED; resolve(false); return true;
+      }
       function go() {
+        if (halted()) return;
         attempt++;
         selectAllAndPaste();
         setTimeout(function () {
+          if (halted()) return;
           var registered = accepted();
           // An emptied editor legitimately holds one empty paragraph.
           var clean = registered && (expected === "" || !hasSpacerArtifacts(editorEl));
@@ -2890,7 +2896,7 @@
       var short = String(f.name).split(/[\\/]/).pop();
       if (!/\.(md|markdown|txt)$/i.test(short)) { src.unmatched.push(short); return; }
       if (isMainPromptName(f.name)) {
-        if (!addPart(src, "main-prompt", f.text)) src.unmatched.push(short + " (duplicate of Main Prompt — the first file was used)");
+        if (!addPart(src, "main-prompt", f.text)) src.unmatched.push(short + " (duplicate of Main Prompt: the first file was used)");
         src.mainWhole = true;
         return;
       }
@@ -2907,10 +2913,10 @@
         var had = src.partFile[sec.key];
         if (had && ((full && !had.full) || (full === had.full && plain && !had.plain))) {
           src.parts[sec.key] = String(f.text == null ? "" : f.text);
-          src.unmatched.push(had.short + " (duplicate of " + sec.title + " — " + short + " was used)");
+          src.unmatched.push(had.short + " (duplicate of " + sec.title + ": " + short + " was used)");
           src.partFile[sec.key] = { short: short, plain: plain, full: full };
         } else {
-          src.unmatched.push(short + " (duplicate of " + sec.title + " — " + (had ? had.short : "the first file") + " was used)");
+          src.unmatched.push(short + " (duplicate of " + sec.title + ": " + (had ? had.short : "the first file") + " was used)");
         }
         return;
       }
@@ -2976,12 +2982,13 @@
     var apiFieldNote = "";
     // Not Ringg (Rezolv or POC): Ringg's End Call tool becomes "[END CALL]".
     if (isTwoField()) {
-      var ecP = {}, ecN = 0;
+      var ecP = {}, ecN = 0, ecT = 0;
       Object.keys(P).forEach(function (k) {
         ecP[k] = endCallRefsMd(P[k]);
-        if (ecP[k] !== P[k]) ecN += (String(P[k]).match(END_CALL_REF_RE) || []).length;
+        if (ecP[k] !== P[k]) { ecN += (String(P[k]).match(END_CALL_REF_RE) || []).length; ecT += endCallTypedN(P[k]); }
       });
-      if (ecN) notes.push("Ringg's End Call tool (@||end_call||) was pasted as [END CALL] — " + ecN + " place" + (ecN === 1 ? "" : "s") + ".");
+      if (ecN) notes.push("Ringg's End Call tool (@||end_call||) was pasted as [END CALL]: " + ecN + " place" + (ecN === 1 ? "" : "s") + ".");
+      if (ecT) notes.push("[END_CALL] or [END] was pasted as [END CALL], the form that ends the call on Rezolv: " + ecT + " place" + (ecT === 1 ? "" : "s") + ".");
       P = ecP;
     }
     if (isTwoField() && d2NewUi()) {
@@ -3002,7 +3009,7 @@
           .map(function (k) { return k === "first-message" ? "First Message" : bucketHeading(k); }).join(" + ") + " only";
     }
     if (src.kind === "two" && !has("first-message")) kindLabel = "Main Prompt only";
-    var detected = src.single ? ".md file — " + kindLabel.replace(/ ZIP\b/, "")
+    var detected = src.single ? ".md file: " + kindLabel.replace(/ ZIP\b/, "")
       : ((src.kind === "five" || src.kind === "two") && !/ only$/.test(kindLabel)) ? kindLabel : "ZIP with " + kindLabel;
 
     if (has("first-message")) matched.push(mkMatch("first-message", cleanText(P["first-message"])));
@@ -3025,13 +3032,13 @@
           parts = sp.parts; how = "# headings";
         } else if (sp.preH1) {
           notes.push("Main Prompt couldn't be split into the 4 buckets (" + sp.reason.replace(/\.$/, "") +
-            ") — it was NOT imported. Use the headings “# Objective”, “# Response Guidelines”, “# Conversation Flow”, “# FAQs”.");
+            "). It was NOT imported. Use the headings “# Objective”, “# Response Guidelines”, “# Conversation Flow”, “# FAQs”.");
           unmatched.push(src.single ? "Main Prompt section" : "Main Prompt file");
         } else if (sp.pre && sp.parts) {
           // Keep text above the first heading: it goes at the start of that section.
           parts = sp.parts; how = "# headings";
           parts[sp.firstKey] = sp.pre + (parts[sp.firstKey] ? "\n\n" + parts[sp.firstKey] : "");
-          notes.push("Main Prompt has text above its first # heading — it was added to the start of " + bucketHeading(sp.firstKey) + ".");
+          notes.push("Main Prompt has text above its first # heading. It was added to the start of " + bucketHeading(sp.firstKey) + ".");
         } else if (!meaningful(mp)) {
           parts = {};                                   // empty Main Prompt = all 4 empty
         } else {
@@ -3045,17 +3052,17 @@
             loose.matched.forEach(function (m) {
               if (m.sec.key === "first-message") {
                 if (!has("first-message")) matched.push(mkMatch("first-message", cleanText(m.file.text)));
-                else if (meaningful(m.file.text)) notes.push("Main Prompt also has a First Message section — the First message file was used; that section was NOT imported.");
+                else if (meaningful(m.file.text)) notes.push("Main Prompt also has a First Message section. The First message file was used; that section was NOT imported.");
                 return;
               }
               parts[m.sec.key] = m.file.text;
             });
             how = "loose";
             (loose.notes || []).forEach(function (n) { notes.push(n); });
-            notes.push("Main Prompt headings weren't the standard “# Section” form — split using the section names it contains.");
+            notes.push("Main Prompt headings weren't the standard “# Section” form, so it was split using the section names it contains.");
           } else {
             notes.push("Main Prompt couldn't be split into the 4 buckets (" + (sp.reason || "no section headings") +
-              ") — it was NOT imported. Add “# Objective”, “# Response Guidelines”, “# Conversation Flow”, “# FAQs” headings, or import it on a page with a single Main Prompt field.");
+              "). It was NOT imported. Add “# Objective”, “# Response Guidelines”, “# Conversation Flow”, “# FAQs” headings, or import it on a page with a single Main Prompt field.");
             unmatched.push(src.single ? "Main Prompt section" : "Main Prompt file");
           }
         }
@@ -3072,9 +3079,9 @@
           var cleared = MAIN_SPLIT_KEYS.filter(function (k) {
             return bucket[k] === "" && meaningful(curMap[k]);
           }).map(bucketHeading);
-          if (overridden.length) notes.push("Main Prompt also has " + overridden.join(", ") + " — the separate file was used; that Main Prompt section was NOT imported.");
+          if (overridden.length) notes.push("Main Prompt also has " + overridden.join(", ") + ". The separate file was used; that Main Prompt section was NOT imported.");
           if (how === "# headings") notes.push("Main Prompt split by its # headings into the 4 buckets.");
-          if (cleared.length) notes.push("Main Prompt has no section for: " + cleared.join(", ") + " — those buckets will be emptied.");
+          if (cleared.length) notes.push("Main Prompt has no section for: " + cleared.join(", ") + ". Those buckets will be emptied.");
         }
       }
       MAIN_SPLIT_KEYS.forEach(function (k) {
@@ -3087,7 +3094,7 @@
       var nIn = Object.keys(incoming).length;
       if (has("main-prompt")) {
         matched.push(mkMatch("main-prompt", cleanText(P["main-prompt"])));
-        if (nIn) notes.push("Both a Main Prompt file and separate bucket files were found — the Main Prompt file was used.");
+        if (nIn) notes.push("Both a Main Prompt file and separate bucket files were found. The Main Prompt file was used.");
       } else if (nIn === 4) {
         matched.push(mkMatch("main-prompt", collateMain(incoming)));
         notes.push("Objective, Response Guidelines, Conversation Flow and FAQs combined into " + tMP() + ", each under its own # heading.");
@@ -3103,14 +3110,14 @@
           Object.keys(incoming).forEach(function (k) { merged[k] = incoming[k]; });
           var body = collateMain(merged);
           matched.push(mkMatch("main-prompt", csp.pre ? csp.pre + (body ? "\n\n" + body : "") : body));
-          notes.push("Only " + names + " will change inside " + tMP() + " — its other # sections" +
+          notes.push("Only " + names + " will change inside " + tMP() + ". Its other # sections" +
             (csp.pre ? " and the text above its first # heading are" : " are") + " kept.");
         } else {
           matched.push(mkMatch("main-prompt", collateMain(incoming)));
           if (meaningful(cur)) {
             notes.push("The current " + tMP() + " couldn't be split into its # sections (" +
               String(csp.reason || "no section headings").replace(/\.$/, "") + "), so " + names +
-              " can't be slotted in — the WHOLE " + tMP() + " will be replaced. Check the diff.");
+              " can't be slotted in. The WHOLE " + tMP() + " will be replaced. Check the diff.");
           }
         }
       }
@@ -3121,7 +3128,7 @@
     var emptied = matched.filter(function (m) {
       return !meaningful(m.file.text) && meaningful(curMap[m.sec.key]) && already.indexOf(m.sec.title) === -1;
     }).map(function (m) { return m.sec.title; });
-    if (emptied.length) notes.push("The file has no content for " + emptied.join(", ") + " — " + (emptied.length === 1 ? "that field" : "those fields") +
+    if (emptied.length) notes.push("The file has no content for " + emptied.join(", ") + ". " + (emptied.length === 1 ? "That field" : "Those fields") +
       (isTwoField() && d2NewUi() ? " can't be emptied on this dashboard (it keeps the old text) and will be left as is." : " will be emptied."));
 
     var seen = {};
@@ -3131,22 +3138,26 @@
   }
 
   // Read the current fields, build the plan against them, show the review.
-  function beginImport(src) {
+  function beginImport(src, at) {
+    at = at || ppHere();   // the bot the file was chosen on
     var gen = ++opGen; // supersede any in-flight panel refresh so it can't render over us
     if (src && src.error) { renderImportPlan({ error: src.error }, null); return; }
     if (src && src.ambiguous) { renderMdTargetPicker(src.text, src.fileName); return; }
     freshPanel("Import");
-    var rd = el("div", "rs-note", "Reading the current fields on the page to build the diff…");
+    imScope("reading");
+    var rd = el("div", "rs-note rs-working");
+    rd.innerHTML = IC.spin;
+    rd.appendChild(el("span", null, "Reading the current fields on the page to build the diff…"));
     rd.setAttribute("aria-live", "polite");
     panel.appendChild(rd);
     // The panel was closed or moved on while the fields were read: don't draw
     // over it — keep the review for when Import opens again.
     function show(plan, curMap) {
       if (gen !== opGen || !UI.card) {
-        if (plan && !plan.error && plan.matched && plan.matched.length) _pendingReview = { plan: plan, curMap: curMap, src: src, botId: pageBotId(), pageKey: pageKeyNow() };
+        if (plan && !plan.error && plan.matched && plan.matched.length) _pendingReview = { plan: plan, curMap: curMap, src: src, botId: at.botId, pageKey: at.pageKey };
         return;
       }
-      renderImportPlan(plan, curMap, src);
+      renderImportPlan(plan, curMap, src, null, at, true);
     }
     return runExclusive(function () { return collectSections("import"); }).then(function (cur) {
       var curMap = {};
@@ -3157,7 +3168,7 @@
       // (an unread page differs from {} → the review is rebuilt, never stale).
       show(resolveImportPlan(src, {}), {});
       toast((err && err.busy ? String(err.message || ppBusyText()) : readFailText(err)) +
-        (err && err.busy ? "" : " — the review can't compare against the current fields."), null, "info");
+        (err && err.busy ? "" : ". The review can't compare against the current fields."), null, "info");
     });
   }
 
@@ -3206,27 +3217,29 @@
       var want = driftText(tmp, true), got = driftText(el, false);
       if (want === got) return "";
       var strip = function (x) { return x.replace(/[*_~`]/g, ""); };
-      if (strip(want) === strip(got)) return "the editor turned some literal * _ ~ ` characters into formatting — review";
-      return "text on the page differs from the file — review";
+      if (strip(want) === strip(got)) return "the editor turned some literal * _ ~ ` characters into formatting: review it";
+      return "text on the page differs from the file: review it";
     } catch (e) { return ""; }
   }
 
   // New layout limits (verified on QA 2026-11-05), reported — never worked around:
   // an empty prompt field can't be stored, and a table makes Save fail (the
   // editor adds style="min-width…" to tables and that request is rejected).
-  var V2_NO_CLEAR = "this dashboard can't empty a prompt field (Save keeps the old text) — left as it was";
+  var V2_NO_CLEAR = "this dashboard can't empty a prompt field (Save keeps the old text), so it was left as it was";
   function v2TableSaveWarning(el) {
     try {
       if (!d2NewUi() || !el || !el.querySelector("table")) return "";
-      return "it holds a table — on this dashboard Save can fail for tables (\"Couldn't save your changes\"); if it does, turn the table into a list and save again";
+      return "it holds a table: on this dashboard Save can fail for tables (\"Couldn't save your changes\"); if it does, turn the table into a list and save again";
     } catch (e) { return ""; }
   }
 
   // Perform the writes. Returns per-section results.
-  async function runImport(matched) {
+  // at: the bot this was started on (ppHere); nothing is written on another one.
+  async function runImport(matched, at) {
+    var left = false, away = function () { return left || (left = !!at && !backupIsHere(at)); };
     // Ringg: write only on the Prompt section — never into another section's boxes.
     if (!isTwoField() && !(await ringgToPrompt())) {
-      return matched.map(function (m) { return { title: m.sec.title, ok: false, reason: "the Prompt section couldn't be opened — nothing was written" }; });
+      return matched.map(function (m) { return { title: m.sec.title, ok: false, reason: "the Prompt section couldn't be opened, so nothing was written" }; });
     }
     if (!isTwoField()) {
       try {
@@ -3240,6 +3253,7 @@
     var results = [];
     for (var i = 0; i < matched.length; i++) {
       var sec = matched[i].sec, file = matched[i].file;
+      if (away()) { results.push({ title: sec.title, ok: false, moved: true, reason: PP_MOVED }); continue; }
       var el = editors[sec.key];
       if (!el) { results.push({ title: sec.title, ok: false, reason: "editor not found" }); continue; }
       if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
@@ -3265,7 +3279,8 @@
         results.push({ title: sec.title, ok: false, reason: V2_NO_CLEAR });
         continue;
       }
-      var ok = await pasteHtmlIntoEditor(el, html);
+      var ok = await pasteHtmlIntoEditor(el, html, { stop: away });
+      if (!ok && away()) { results.push({ title: sec.title, ok: false, moved: true, reason: PP_MOVED }); continue; }
       var res = { title: sec.title, ok: ok, reason: ok ? "" : (_pasteWhy || "the field didn't accept the text (paste not registered)") };
       if (ok) {
         var drift = pasteDrift(html, el);
@@ -3307,6 +3322,30 @@
     return true;
   }
 
+  function aboutBotLook() { _aboutBot.forEach(function (it) { if (it.node.isConnected) aboutBotLine(it); }); }
+  // The bot (or page) as it is now. A job notes it before its first wait, when
+  // the person pressed the button, and writes nothing more once backupIsHere() says no.
+  function ppHere() { return { botId: pageBotId(), pageKey: pageKeyNow() }; }
+  // A line of a report that is about the bot the job ran on (at): "Press Save on
+  // the page" shows only while that bot is open; on another bot the line says so.
+  var _aboutBot = [];
+  function ppAboutBot(node, at, here) {
+    var it = { node: node, at: at, here: here, fresh: true };
+    _aboutBot = _aboutBot.filter(function (x) { return x.node.isConnected; }).concat(it);
+    aboutBotLine(it);
+    return node;
+  }
+  function aboutBotLine(it) {
+    var here = backupIsHere(it.at);
+    if (here) it.fresh = false;   // it may be saved from now on: "not saved" is no longer said
+    var dirty = ["import", "find", "keys"].some(function (k) { var d = _dockDirty[k]; return !!d && d.botId === it.at.botId && d.pageKey === it.at.pageKey; });
+    var text = here ? it.here : "Another bot is open now. This was done on the first bot" + (dirty && it.fresh ? " and is not saved" : "") +
+      ". Go back to it to check " + (dirty ? "and save." : "it.");
+    if (it.node.textContent !== text) it.node.textContent = text;
+    it.node.style.display = text ? "" : "none";
+  }
+  var PP_MOVED = "another bot was opened before this field was done. Nothing was written there";
+
   function backupWhat() { return isTwoField() ? tFM() + " + " + tMP() : "the 5 buckets"; }
 
   function backupStamp(d) {
@@ -3321,8 +3360,7 @@
     try {
       var files = isTwoField() ? sectionsToTwoFiles(_lastBackup.sections) : sectionsToFiles(_lastBackup.sections);
       saveZip(files, "backup-" + fileBase(nameFromUI() || assistantName()) + "-" + backupStamp(_lastBackup.when) + ".zip");
-      toast("Backup downloaded — " + backupWhat() + " as they were before this import.");
-      setLinks(true);
+      toast("Backup downloaded: " + backupWhat() + " as they were before this import.");
     } catch (e) { toast("Couldn't build the backup zip."); }
   }
 
@@ -3331,20 +3369,19 @@
     if (!_lastBackup) { toast("No backup to undo."); return; }
     // A backup belongs to the bot it was taken on.
     if (!backupIsHere(_lastBackup)) {
-      toast("This backup belongs to another bot — open that bot to undo, or download the backup.", null, "info");
+      toast("This backup belongs to another bot. Open that bot to undo, or download the backup.", null, "info");
       return;
     }
-    var keepF = focusKeeper();
-    if (btn) { btn.disabled = true; btn.textContent = "Undoing…"; }
-    setLinks(false);
+    var keepF = focusKeeper(), bk = _lastBackup;
+    if (btn) { btn.disabled = true; imLabel(btn, "Undoing…", true); }
     var keys = (_lastBackup.importedKeys && _lastBackup.importedKeys.length)
       ? _lastBackup.importedKeys
       : _lastBackup.matched.map(function (m) { return m.sec.key; });
     var restore = _lastBackup.matched.filter(function (m) { return keys.indexOf(m.sec.key) !== -1; });
     var notFound = function () {
-      if (btn) { btn.disabled = false; btn.textContent = "Undo import"; }
+      if (btn) { btn.disabled = false; imLabel(btn, "Undo import"); }
       keepF();
-      toast("Couldn't find the First Message and Main Prompt editors — open the Prompt tab and try Undo again.", null, "info");
+      toast("Couldn't find the First Message and Main Prompt editors. Open the Prompt tab and try Undo again.", null, "info");
     };
     var bothEditors = function () { var g = twoFieldEditors(); return !!(g.fm && g.mp); };
     var results;
@@ -3355,7 +3392,7 @@
     if (isTwoField() && d2NewUi()) {
       var rp = await d2OnPromptSection(async function () {
         for (var w = 0; w < 20 && !bothEditors(); w++) await sleep(150);
-        return bothEditors() ? await runImport(restore) : null;
+        return bothEditors() ? await runImport(restore, bk) : null;
       }, "import");
       results = rp.ok ? rp.value : null;
       if (!results) { notFound(); return; }
@@ -3368,10 +3405,10 @@
         } catch (e) {}
         if (!bothEditors()) { notFound(); return; }
       }
-      results = await runImport(restore);
+      results = await runImport(restore, bk);
     }
-    if (_lastBackup) _lastBackup.undone = true;
-    showImportResults(results, { undone: true }, btn && btn._gen); keepF();
+    if (_lastBackup && !results.some(function (r) { return r.moved; })) _lastBackup.undone = true;
+    showImportResults(results, { undone: true, at: bk }, btn && btn._gen); keepF();
   }
   // Undo writes the page: under the busy lock like any other import.
   var undoLastImportUnlocked = undoLastImport;
@@ -3385,14 +3422,14 @@
   // last one is only held here so it stays alive while the dialog is open.
   var _pickerInput = null;
   function pickFile(accept, onFile) {
-    var input = document.createElement("input");
+    var input = document.createElement("input"), at = ppHere();
     input.type = "file";
     input.accept = accept;
     _pickerInput = input;
     input.addEventListener("change", function () {
       var file = input.files && input.files[0];
       if (_pickerInput === input) _pickerInput = null;
-      onFile(file);
+      onFile(file, at);
     });
     input.addEventListener("cancel", function () { if (_pickerInput === input) _pickerInput = null; });
     input.click();
@@ -3516,7 +3553,7 @@
       if (byKey[cur.key]) {
         // The same section twice: keep BOTH parts (never drop text silently).
         if (bodyS) byKey[cur.key].file.text = (byKey[cur.key].file.text ? byKey[cur.key].file.text + "\n\n" : "") + bodyS;
-        notes.push("“" + sec2.title + "” appears more than once — the parts were joined in order.");
+        notes.push("“" + sec2.title + "” appears more than once. The parts were joined in order.");
         continue;
       }
       byKey[cur.key] = { sec: sec2, file: { name: sec2.filename, text: bodyS } };
@@ -3535,6 +3572,7 @@
   // user say which bucket this file belongs to.
   function renderMdTargetPicker(text, fileName) {
     freshPanel("Import .md — choose field");
+    imScope("pick");
     var targets = siteTargets();
     var info = el("div", "rs-lead");
     info.appendChild(el("b", null, "“" + fileName + "”"));
@@ -3559,15 +3597,17 @@
     var go = mkBtn("Continue", primaryBtn(), function () {
       var key = picked();
       var src = newSource();
+      src.fileName = fileName;   // shown on the review's first line
       addPart(src, key, String(text || "").trim());
       src.kind = sourceKind(src); src.single = true;
       if (key === "main-prompt") src.mainWhole = true;
       // Reading the fields drives the page: under the import lock, like a drop.
-      if (!ppLock("import")) { toast(ppBusyText(), null, "info"); return; }
+      if (!ppLock("import", true)) { toast(ppBusyText(), null, "info"); return; }
       Promise.resolve(beginImport(src)).then(function () { ppUnlock("import"); }, function () { ppUnlock("import"); });
     });
     var cancel = mkBtn("Cancel", secondaryBtn(), function () { renderImportHome(); });
-    row.appendChild(go); row.appendChild(cancel);
+    imFace(go, IC_D.imp, "up", "Continue"); imFace(cancel, IC_D.cross, "", "Cancel");
+    row.appendChild(ppJob(go)); row.appendChild(cancel);
     footer().appendChild(row);
     setTimeout(function () { try { group.querySelector("input:checked").focus(); } catch (e) {} }, 50);
   }
@@ -3926,7 +3966,8 @@
   // New layout, another section open: replace on the Prompt section (the edit
   // stays pending in the page-wide save bar), then come back.
   // onStep(title, i, n): optional progress callback (the panel shows it).
-  async function replaceAllBuckets(query, replacement, opts, onStep) {
+  // at: the bot Replace all was pressed on; nothing is written on another one.
+  async function replaceAllBuckets(query, replacement, opts, onStep, at) {
     // The write step scrolls each editor into view: put the page back where the user had it.
     var sx = window.scrollX, sy = window.scrollY;
     // Dashboards scroll inside a container too: remember each editor's scrolled ancestors.
@@ -3945,11 +3986,11 @@
     try {
       if (ringgOffPrompt() && !(await ringgToPrompt())) { var noneR = []; noneR.notOpened = "noprompt"; return noneR; }
       if (d2OffPrompt()) {
-        var r = await d2OnPromptSection(function () { return replaceAllHere(query, replacement, opts, onStep); }, "replace");
+        var r = await d2OnPromptSection(function () { return replaceAllHere(query, replacement, opts, onStep, at); }, "replace");
         if (r.ok) return r.value;
         var none = []; none.notOpened = r.why; return none;
       }
-      return await replaceAllHere(query, replacement, opts, onStep);
+      return await replaceAllHere(query, replacement, opts, onStep, at);
     } finally {
       putBack(); try { requestAnimationFrame(putBack); } catch (e) {}
     }
@@ -3959,7 +4000,8 @@
   var REPLACE_BIG = 200000;   // chars of field HTML: past this, fail fast and yield more
   // Failed results carry why: "paste" (the page ignored the edit), "mismatch"
   // (it took a different text), "readonly", "partial-read", "empty", "gone", "error".
-  async function replaceAllHere(query, replacement, opts, onStep) {
+  async function replaceAllHere(query, replacement, opts, onStep, at) {
+    var left = false, away = function () { return left || (left = !!at && !backupIsHere(at)); };
     await openCollapsedForFind();
     var map = findEditors();
 
@@ -3967,6 +4009,7 @@
     for (var s = 0; s < map.length; s++) {
       var m = map[s];
       if (!m.el) continue;
+      if (away()) { results.push({ title: m.title, n: 0, ok: false, why: "moved", undo: null }); break; }
       if (!m.el.isConnected) { results.push({ title: m.title, n: 0, ok: false, why: "gone", undo: null }); continue; }
       var md;
       if (m.el.tagName === "TEXTAREA" || m.el.tagName === "INPUT") {
@@ -4024,7 +4067,8 @@
         // and a big prompt is spared one more full parse.
         var beforeSig = fieldSignature(m.el);
         if (big) await yieldUi();
-        var ok = await pasteHtmlIntoEditor(m.el, outHtml, { failFast: big });
+        var ok = await pasteHtmlIntoEditor(m.el, outHtml, { failFast: big, stop: away });
+        if (!ok && away()) { results.push({ title: m.title, n: count, ok: false, why: "moved", undo: null }); break; }
         var why = ok ? "" : (/doesn't match/.test(_pasteWhy) ? "mismatch" : "paste");
         // A refused write leaves the whole field selected (it looks "done") — drop that.
         if (!ok) { try { var sel0 = window.getSelection(); if (sel0) sel0.removeAllRanges(); } catch (e) {} }
@@ -4035,7 +4079,8 @@
         // The page's editor may turn * _ ~ ` in the replacement into formatting — say so.
         if (ok) { var dr = pasteDrift(outHtml, m.el); if (dr) rr.warn = dr; }
         if (ok) { var tw2 = v2TableSaveWarning(m.el); if (tw2) rr.warn = (rr.warn ? rr.warn + "; " : "") + tw2; }
-        if (ok && cap.short) rr.warn = (rr.warn ? rr.warn + "; " : "") + "the field's read came back a bit shorter than it shows — check it";
+        if (ok && cap.short) rr.warn = (rr.warn ? rr.warn + "; " : "") + "the field's read came back a bit shorter than it shows: check it";
+        if (rr.undo) rr.undo.after = fieldSignature(m.el);   // now: later the page may show another bot
         results.push(rr);
       }
       await sleep(150);
@@ -4043,20 +4088,21 @@
 
     // What each field holds right after the replace — Undo checks it, so text
     // the user typed afterwards is never silently thrown away.
-    results.forEach(function (r) { if (r.undo && typeof r.undo.value !== "string") r.undo.after = fieldSignature(r.undo.el); });
+    if (!away()) results.forEach(function (r) { if (r.undo && typeof r.undo.value !== "string") r.undo.after = fieldSignature(r.undo.el); });
     return results;
   }
 
   // Plain-language reason + next step for a field Replace couldn't write.
   function replaceWhyText(r) {
     switch (r.why) {
-      case "paste": return "the page didn't accept the change — click into the field once, then try again. Your text is unchanged.";
-      case "mismatch": return "the page took the change differently than expected — check this field, or press Undo replace to put it back.";
-      case "readonly": return "the field is locked (read-only) right now — make it editable on the page, then try again. Your text is unchanged.";
-      case "partial-read": return "PromptPort couldn't read the whole field, so it left it alone — scroll through the field once so it fully loads, then try again. Your text is unchanged.";
+      case "paste": return "the page didn't accept the change. Click into the field once, then try again. Your text is unchanged.";
+      case "mismatch": return "the page took the change differently than expected. Check this field, or press Undo replace to put it back.";
+      case "readonly": return "the field is locked (read-only) right now. Make it editable on the page, then try again. Your text is unchanged.";
+      case "partial-read": return "PromptPort couldn't read the whole field, so it left it alone. Scroll through the field once so it fully loads, then try again. Your text is unchanged.";
+      case "moved": return PP_MOVED + ". Go back to the first bot, check its fields, then try again.";
       case "empty": return V2_NO_CLEAR + ".";
-      case "gone": return "the field closed while replacing — open the Prompt section, then try again. Your text is unchanged.";
-      default: return "something went wrong writing to the field — reload the page, then try again. Your text is unchanged.";
+      case "gone": return "the field closed while replacing. Open the Prompt section, then try again. Your text is unchanged.";
+      default: return "something went wrong writing to the field. Reload the page, then try again. Your text is unchanged.";
     }
   }
 
@@ -4074,16 +4120,18 @@
   // changed after the replace is skipped (changed: true) — never overwritten.
   // An editor the page re-mounted (e.g. the user left the section and came
   // back) is found again by its field key; its content check below still applies.
-  async function undoReplaceAll(results) {
+  async function undoReplaceAll(results, at) {
     if (d2OffPrompt() && results.some(function (r) { return r.undo && r.undo.el && !r.undo.el.isConnected; })) {
-      var r = await d2OnPromptSection(function () { return undoReplaceHere(results); }, "replace");
+      var r = await d2OnPromptSection(function () { return undoReplaceHere(results, at); }, "replace");
       if (r.ok) return r.value;
     }
-    return undoReplaceHere(results);
+    return undoReplaceHere(results, at);
   }
-  async function undoReplaceHere(results) {
+  async function undoReplaceHere(results, at) {
+    var left = false, away = function () { return left || (left = !!at && !backupIsHere(at)); };
     var out = [];
     for (var i = 0; i < results.length; i++) {
+      if (away()) { if (results[i].undo) out.push({ title: results[i].title, ok: false, moved: true }); continue; }
       var u = results[i].undo;
       if (u && u.el && !u.el.isConnected && u.key) {
         var re = findEditors().filter(function (x) { return x.key === u.key && x.el; })[0];
@@ -4097,675 +4145,627 @@
         if (typeof u.value === "string") {
           var setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(u.el), "value").set;
           setter.call(u.el, u.value); u.el.dispatchEvent(new Event("input", { bubbles: true })); ok = true;
-        } else ok = await pasteHtmlIntoEditor(u.el, u.html);
+        } else ok = await pasteHtmlIntoEditor(u.el, u.html, { stop: away });
       } catch (e) { ok = false; }
-      out.push({ title: results[i].title, ok: ok });
+      out.push({ title: results[i].title, ok: ok, moved: !ok && away() });
       await sleep(120);
     }
     return out;
   }
 
   // ---- v2 UI (Shadow-DOM design system) -----------------------------------
+  // Per-screen CSS: each screen pushes its own rules (RS_EXTRA.push(`…`)) right
+  // above its render function; ensureHost appends them after the shared block.
+  var RS_EXTRA = [];
   var RS_CSS = `
 :host{
-  /* greys: the whole interface */
-  --ink:#1a1a1a; --graphite:#4d4d4d; --steel:#6e6e6e; --ash:#cfcfcf; --mist:#ececec; --paper:#f7f7f7; --white:#ffffff;
-  --rs:#dc2626;   /* red stroke: error callout border, error flash */
-  /* corners (Wireframe Box v3, pencil-drawn-ui 2026-12): even, not hand-drawn —
-     10 px controls, 14 px panel / cards, 6 px pills, round marks round */
-  --panel:14px; --r-card:var(--panel);
-  --r-ctl:10px; --r-ctl2:10px; --r-s:6px; --r-pill:999px;
-  --blob:50%;
-  --hatch:repeating-linear-gradient(-45deg,var(--mist) 0 2px,transparent 2px 8px);
-  /* type + motion */
+  /* PromptPort redesign (v7 look): one green, soft greys, hairlines, soft shadow */
+  --green:#0B6B57; --green-h:#095A49; --tint:#E1EFEA; --tint-h:#D3E7E0;
+  --ink:#17211E; --grey:#5B6763; --line:#E3E8E6; --ctl:#CBD4D0; --field:#84918C; --quiet:#F0F4F2; --off:#EEF1F0; --page:#F3F5F4; --white:#FFFFFF;
+  --warn-bg:#FFF4E0; --warn-fg:#8A4B00; --amber:#B86200; --add-bg:#EAF5EF; --add-fg:#17523F; --del-bg:#FBEEEC; --del-fg:#8C2F25; --red:#9A362A;
+  --r-card:16px; --r-ctl:10px; --r-s:5px;
+  --sh:0 16px 56px rgba(23,33,30,.13); --sh-lift:0 4px 12px rgba(11,107,87,.18);
+  /* type + motion (Verdana is wide: one step under the boards' sizes) */
   --rs-font:Verdana,Geneva,"DejaVu Sans",sans-serif;
-  --rs-dur:.2s; --rs-ease:cubic-bezier(.22,.9,.3,1); --rs-out:cubic-bezier(.16,1,.3,1); --rs-spring:cubic-bezier(.34,1.56,.64,1);
-  /* shadows (v3): one hard ink shadow, no blur, three depths */
-  --sh-s:2px 2px 0 var(--ink); --sh-card:3px 3px 0 var(--ink); --sh-pop:4px 5px 0 var(--ink); --sh-ctl:3px 3px 0 var(--ink); --sh-dk:3px 3px 0 var(--ink);
-  /* comfortable type scale (PromptPort profile) */
-  --fs-xs:11px; --fs-s:12px; --fs-m:13px; --fs-l:15px; --fs-tab:14px;
-  /* control heights: default control / primary button */
-  --h:40px; --hp:48px;
+  --rs-out:cubic-bezier(.2,.9,.2,1); --rs-spring:cubic-bezier(.2,1.6,.4,1);
+  --fs-xs:11px; --fs-s:12px; --fs-m:13px; --fs-l:14px; --fs-title:17px;
+  --h:40px; --hp:44px;
+  /* where the dock and the card may sit: 12px from the window's top and bottom
+     (more at the bottom on hosts with a save bar, or beside another build) */
+  --pp-top:12px; --pp-bot:12px; --pp-right:12px; --pp-card-right:76px;
+  /* the dock's top edge: --pp-y (0 top … 1 bottom, set by dragging) of the room it
+     can move in, never above --pp-min; --pp-dh is its height (dockSync) */
+  --pp-y:.5; --pp-dh:138px; --pp-min:12px;
+  --pp-dt:max(min(var(--pp-min),100% - var(--pp-bot) - var(--pp-dh)),var(--pp-top) + (100% - var(--pp-top) - var(--pp-bot) - var(--pp-dh))*var(--pp-y));
+  /* the card keeps this far from the window's top and bottom */
+  --pp-ct:24px; --pp-cb:calc(var(--pp-bot) + 12px);
 }
+:host([data-pp-ringg]){--pp-min:72px}   /* Ringg's own Save sits at the top right: the dock stops below it */
+@media (max-height:560px){:host{--pp-ct:12px;--pp-cb:var(--pp-bot)}}
+/* a hidden tab: every loop waits */
+:host([data-pp-hidden]) *{animation-play-state:paused!important}
+:host([data-pp-coexist]){--pp-bot:96px}
 .rs-launcher,.rs-panel,.rs-toasts{font-family:var(--rs-font);color:var(--ink);font-style:normal;font-variant:normal;font-weight:normal;
   text-transform:none;letter-spacing:normal;word-spacing:normal;text-shadow:none;text-align:left;text-indent:0;white-space:normal;direction:ltr;
-  line-height:1.45;font-size:var(--fs-m);-webkit-text-stroke:0;text-decoration:none}
-.rs-panel button,.rs-panel input,.rs-panel select{font-family:var(--rs-font)}
-/* ---- launcher ---- */
-.rs-launcher{position:fixed;right:22px;bottom:22px;z-index:2147483647;display:inline-flex;align-items:center;gap:12px;
-  min-height:62px;min-width:94px;justify-content:center;text-align:center;box-sizing:border-box;padding:10px 24px;border:2px solid var(--ink);border-radius:3px;cursor:pointer;
-  color:var(--white);background:var(--ink);box-shadow:4px 5px 0 var(--steel);font-size:17px;font-weight:bold;
-  transition:transform var(--rs-dur) var(--rs-ease),box-shadow var(--rs-dur) var(--rs-ease)}
-.rs-ver{position:absolute;left:6px;top:5px;font-size:var(--fs-xs);line-height:1;font-weight:700;letter-spacing:.02em;opacity:.85;pointer-events:none}
-@media(hover:hover){.rs-launcher:hover{transform:translate(-1px,-1px);box-shadow:5px 6px 0 var(--steel)}}
-.rs-launcher:active{transform:translate(1px,1px);box-shadow:2px 2px 0 var(--steel)}
-.rs-launcher.rs-tucked{transform:translateX(calc(100% - 14px))}
-/* hover peek is mouse-only; touch and keyboard untuck in JS (a tap untucks and opens, focus or any key slides it out) */
-@media(hover:hover){.rs-launcher.rs-tucked:hover{transform:translateX(calc(100% - 53px))}}
-.rs-star{width:22px;height:22px;flex:none;display:block;transition:transform .6s var(--rs-spring)}
-.rs-launcher .rs-badge{border-radius:2px;padding:3.2px 10px;font-size:var(--fs-tab);line-height:1.4;animation:rs-badge-in .32s cubic-bezier(.34,1.56,.64,1)}
-.rs-badge{background:var(--white);color:var(--ink);border-radius:var(--r-ctl);padding:2.6px 8px;font-size:var(--fs-s);line-height:1.4}
-.rs-badge:empty{display:none}
-.rs-launcher.rs-tucked .rs-badge{display:none}
-@keyframes rs-badge-in{from{opacity:0;transform:scale(.4)}to{opacity:1;transform:none}}
-/* ---- panel shell ---- */
-.rs-panel{position:fixed;right:22px;bottom:100px;z-index:2147483647;width:392px;max-width:calc(100% - 32px);
-  max-height:min(780px,calc(100vh - 118px));display:flex;flex-direction:column;box-sizing:border-box;
-  background:var(--white);border:2px solid var(--ink);border-radius:var(--r-card);box-shadow:var(--sh-pop);
-  transform-origin:bottom right}
-/* another PromptPort build in the same corner: launcher above its launcher, panel
-   beside its panel (or above both launchers when the window is too narrow) */
-:host([data-pp-coexist]) .rs-launcher{bottom:96px}
-:host([data-pp-coexist]) .rs-panel{bottom:174px;max-height:min(780px,calc(100vh - 192px))}
+  line-height:20px;font-size:var(--fs-m);-webkit-text-stroke:0;text-decoration:none}
+.rs-launcher button,.rs-panel button,.rs-panel input,.rs-panel select{font-family:var(--rs-font)}
+/* ---- dock (the launcher): three round tool buttons at the right edge ---- */
+.rs-launcher{position:fixed;right:var(--pp-right);top:var(--pp-dt);height:fit-content;z-index:2147483647;touch-action:none;user-select:none;-webkit-user-select:none;
+  width:52px;box-sizing:border-box;padding:4px;display:flex;flex-direction:column;align-items:center;gap:4px;
+  background:var(--white);border:1px solid var(--line);border-radius:26px;box-shadow:var(--sh);
+  transition:background-color .15s,border-color .15s}
+/* being dragged up or down */
+.rs-launcher.rs-drag,.rs-launcher.rs-drag .rs-tab{cursor:grabbing}
+.rs-launcher.rs-drag .rs-tab:active{transform:none}
+.rs-launcher.rs-drag .rs-tip{display:none}
+.rs-launcher.rs-fileover{background:var(--tint);border-color:var(--green)}
+.rs-launcher.rs-fileover #rs-tab-import{color:var(--green)}
+.rs-tab{position:relative;width:40px;height:40px;flex:none;box-sizing:border-box;margin:0;padding:0;border:0;border-radius:20px;display:flex;align-items:center;justify-content:center;
+  background:transparent;color:var(--grey);cursor:pointer;text-decoration:none;transition:background-color .15s,color .15s,transform .12s}
+.rs-tab[hidden]{display:none}
+@media(hover:hover){.rs-tab:hover{background:var(--quiet);color:var(--ink)}}
+.rs-tab.active,.rs-tab.rs-busy,.rs-tab.active:hover,.rs-tab.rs-busy:hover{background:var(--tint);color:var(--green)}
+.rs-launcher.rs-fileover .rs-tab:not(.active):not(.rs-busy){background:transparent}
+.rs-tab:active{transform:scale(.95)}
+.rs-tab-ic{display:block;flex:none;width:22px;height:22px;pointer-events:none}
+.rs-tab-ring{position:absolute;left:0;top:0;width:40px;height:40px;display:none;pointer-events:none;transform-origin:center}
+.rs-tab.rs-busy .rs-tab-ring{display:block;animation:rs-spin .8s linear infinite}
+.rs-tab-dot{position:absolute;right:3px;top:3px;width:8px;height:8px;box-sizing:content-box;border:2px solid var(--white);border-radius:6px;background:var(--amber);display:none;pointer-events:none}
+.rs-tab.rs-dirty:not(.rs-busy) .rs-tab-dot{display:block;animation:rs-popin .45s var(--rs-spring) both}
+.rs-tip{position:absolute;right:54px;top:4px;height:32px;box-sizing:border-box;padding:6px 12px;border-radius:10px;background:var(--ink);color:var(--white);
+  font-size:var(--fs-s);line-height:20px;font-weight:normal;white-space:nowrap;pointer-events:none;opacity:0;visibility:hidden;transform:translateX(4px);transition:opacity .12s,transform .12s,visibility .12s}
+@media(hover:hover){.rs-launcher:not(.rs-dock-open) .rs-tab:hover .rs-tip{opacity:1;visibility:visible;transform:none}}
+.rs-launcher:not(.rs-dock-open) .rs-tab:focus-visible .rs-tip{opacity:1;visibility:visible;transform:none}
+.rs-tab.rs-busy .rs-tip{display:none}   /* the takeover's pill sits right there and says what is running */
+/* the open tool's dock icon and the card's title icon move gently all the time; another dock icon while it is pointed at, focused or working */
+.rs-tab-ic,.rs-title-ic svg{transform-origin:center}
+#rs-tab-export:is(.active,.rs-busy,:focus-visible) .rs-tab-ic,.rs-ti-export svg{animation:rs-dn 1.6s ease-in-out infinite}
+#rs-tab-import:is(.active,.rs-busy,:focus-visible) .rs-tab-ic,.rs-ti-import svg{animation:rs-up 1.6s ease-in-out infinite}
+#rs-tab-find:is(.active,.rs-busy,:focus-visible) .rs-tab-ic,.rs-ti-find svg{animation:rs-seek 1.8s ease-in-out infinite}
+.rs-ti-magic svg{animation:rs-idle 1.8s ease-in-out infinite}
+@media(hover:hover){
+#rs-tab-export:hover .rs-tab-ic{animation:rs-dn 1.6s ease-in-out infinite}
+#rs-tab-import:hover .rs-tab-ic{animation:rs-up 1.6s ease-in-out infinite}
+#rs-tab-find:hover .rs-tab-ic{animation:rs-seek 1.8s ease-in-out infinite}}
+@keyframes rs-dn{50%{transform:translateY(4px)}}
+@keyframes rs-up{50%{transform:translateY(-4px)}}
+@keyframes rs-seek{30%{transform:rotate(-20deg) scale(1.15)}60%{transform:rotate(12deg) scale(1.15)}}
+@keyframes rs-twk{0%,45%,100%{transform:none;opacity:1}22%{transform:scale(.5) rotate(45deg);opacity:.3}}
+@keyframes rs-turn{50%{transform:rotate(90deg)}}
+@keyframes rs-idle{50%{transform:scale(1.22)}}
+@keyframes rs-lift{0%,100%{transform:none}50%{transform:translateY(-4px)}}
+@keyframes rs-five{0%,36%,100%{opacity:1;transform:none}18%{opacity:.2;transform:scale(.5)}}
+/* ---- card ---- */
+/* its top is the dock's top, pushed up as far as its height (--pp-ch, from shell) needs */
+.rs-panel{position:fixed;right:var(--pp-card-right);top:max(var(--pp-ct),min(var(--pp-dt),100% - var(--pp-cb) - var(--pp-ch,100%)));height:fit-content;z-index:2147483647;
+  width:320px;max-width:calc(100% - var(--pp-card-right) - 12px);max-height:calc(100% - var(--pp-ct) - var(--pp-cb));
+  display:flex;flex-direction:column;box-sizing:border-box;
+  background:var(--white);border:1px solid var(--line);border-radius:var(--r-card);box-shadow:var(--sh);transform-origin:right center}
 .rs-panel.rs-swap{overflow-x:clip}
-.rs-top{flex:none}
-.rs-phead{display:flex;align-items:center;gap:8px;padding:6px 8px 0 18px;min-height:44px}
-.rs-trust{flex:1;min-width:0;display:flex;align-items:center;gap:7px;font-size:var(--fs-s);color:var(--steel)}
-.rs-trust svg{flex:none}
-.rs-trust-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.rs-links{display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-width:0}
-.rs-links[hidden]{display:none}
-.rs-links:not([hidden]){animation:rs-pop .35s var(--rs-ease)}
-@keyframes rs-pop{from{opacity:0;transform:translateY(-4px) scale(.9)}to{opacity:1;transform:none}}
-.rs-linkic{width:30px;height:30px;box-sizing:border-box;display:grid;place-items:center;background:var(--white);
-  border:2px solid var(--ink);border-radius:var(--r-ctl);color:var(--ink);text-decoration:none;box-shadow:2px 2px 0 var(--ink);transition:transform .3s var(--rs-spring)}
-.rs-linkic:nth-child(2){border-radius:var(--r-ctl2)}
-@media(hover:hover){.rs-linkic:hover{background:var(--mist);box-shadow:3px 3px 0 var(--ink);transform:translate(-1px,-1px)}}
-.rs-x{border:none;background:transparent;color:var(--ink);text-align:center;cursor:pointer;width:44px;height:44px;border-radius:var(--r-ctl2);display:grid;place-items:center;flex:none}
-@media(hover:hover){.rs-x:hover{background:var(--paper)}}
-.rs-tabs{display:flex;padding:4px 14px 0;border-bottom:2px dashed var(--ash)}
-.rs-tab{flex:1;border:none;background:transparent;color:var(--steel);text-align:center;font-weight:bold;font-size:var(--fs-tab);padding:10px 4px 12px;min-height:44px;cursor:pointer;position:relative;text-decoration:none}
-@media(hover:hover){.rs-tab:hover{color:var(--ink)}}
-.rs-tab.active{color:var(--ink);text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px;text-decoration-color:currentColor}
-.rs-body{flex:1 1 auto;min-height:0;padding:16px 18px;overflow-y:auto;overscroll-behavior:contain}
+.rs-top{flex:none;padding:20px 20px 0}
+.rs-phead{display:flex;align-items:center;gap:2px;height:32px;margin-bottom:12px}
+.rs-title{flex:1;min-width:0;margin:0;display:flex;align-items:center;gap:8px;font-size:var(--fs-title);line-height:24px;font-weight:600;color:var(--ink)}
+.rs-title-ic{display:flex;flex:none;color:var(--green)}
+.rs-title-ic svg{display:block;width:24px;height:24px}
+.rs-title-t{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rs-links{display:flex;flex:none;gap:2px;align-items:center;min-width:0}
+.rs-linkic{width:28px;height:28px;flex:none;box-sizing:border-box;display:flex;align-items:center;justify-content:center;border:0;border-radius:8px;background:transparent;
+  color:var(--grey);text-decoration:none;transition:background-color .15s,color .15s}
+@media(hover:hover){.rs-linkic:hover{background:var(--quiet);color:var(--ink)}}
+.rs-x{width:32px;height:32px;flex:none;margin:0 -6px 0 0;padding:0;border:0;border-radius:8px;background:transparent;color:var(--grey);cursor:pointer;
+  display:flex;align-items:center;justify-content:center;transition:background-color .15s,color .15s,transform .12s}
+@media(hover:hover){.rs-x:hover{background:var(--quiet);color:var(--ink)}}
+.rs-x:active{transform:scale(.95)}
+.rs-body{flex:1 1 auto;min-height:0;margin-top:-4px;padding:4px 20px 20px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--ctl) transparent}
+.rs-body:has(+ .rs-foot:not(:empty)){padding-bottom:4px}
 .rs-body>:first-child{margin-top:0}
 .rs-body>:last-child{margin-bottom:0}
 .rs-body.rs-more{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 26px),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 26px),transparent)}
-.rs-foot{flex:none;padding:14px 18px 14px;border-top:2px dashed var(--ash);background:var(--white);border-radius:0 0 18px 9px/0 0 7px 20px}
+.rs-foot{flex:none;padding:12px 20px 20px;background:var(--white);border-top:1px solid transparent;border-radius:0 0 calc(var(--r-card) - 1px) calc(var(--r-card) - 1px)}
+.rs-body.rs-more+.rs-foot{border-top-color:var(--line)}
+/* short windows: the card itself scrolls; the same fade sits above its pinned footer */
+.rs-panel.rs-cut>.rs-foot{border-top-color:var(--line)}
+.rs-panel.rs-cut::after{content:"";flex:none;position:sticky;bottom:var(--rs-fh,0px);z-index:1;height:26px;margin-top:-26px;pointer-events:none;background:linear-gradient(to bottom,rgba(255,255,255,0),var(--white))}
 .rs-foot:empty{display:none}
 .rs-foot>:first-child{margin-top:0}
 /* ---- text ---- */
-.rs-note{color:var(--graphite);font-size:12.5px;line-height:1.5;margin:10px 0}
-.rs-muted{color:var(--steel);font-size:var(--fs-s);line-height:1.5;margin:10px 0}
-.rs-lead{font-size:var(--fs-m);line-height:1.5;margin:0 0 12px;min-width:0;overflow-wrap:anywhere}
-.rs-done-line b{color:var(--ink)}
-.rs-introw{display:flex;gap:12px;align-items:flex-start}
-.rs-introw svg{flex:none}
-.rs-introw p{margin:0;font-size:var(--fs-m);line-height:1.5}
-/* ---- export rows ---- */
-.rs-card{display:flex;align-items:center;gap:10px;padding:9px 2px;border:0;border-bottom:2px dashed var(--ash);border-radius:0;margin:0;background:none}
-.rs-card.rs-empty .rs-cname{color:var(--graphite)}
-.rs-ic{width:24px;height:24px;flex:none;display:grid;place-items:center}
+.rs-note{color:var(--grey);font-size:var(--fs-s);line-height:18px;margin:12px 0}
+.rs-muted{color:var(--grey);font-size:var(--fs-s);line-height:18px;margin:12px 0}
+.rs-lead{font-size:var(--fs-m);line-height:20px;margin:0 0 12px;min-width:0;overflow-wrap:anywhere}
+.rs-done-line b{color:var(--ink);font-weight:600}
+/* ---- rows (export sections) ---- */
+.rs-card{display:flex;align-items:center;gap:10px;min-height:36px;padding:0;border:0;border-radius:0;margin:0;background:none;font-size:var(--fs-m)}
+.rs-ic{width:22px;height:22px;flex:none;display:grid;place-items:center;color:var(--green)}
+.rs-ic svg{display:block;width:20px;height:20px}
+.rs-card.rs-empty .rs-ic{color:var(--amber)}
 .rs-grow{flex:1;min-width:0}
-.rs-cname{font-weight:bold;font-size:var(--fs-m);overflow-wrap:anywhere}
-.rs-cmeta{font-size:var(--fs-s);color:var(--steel);text-align:right;flex:none}
-.rs-card.rs-empty .rs-cmeta{color:var(--graphite);font-weight:bold;max-width:58%}
+.rs-cname{font-weight:normal;font-size:var(--fs-m);overflow-wrap:anywhere}
+.rs-cmeta{font-size:var(--fs-s);line-height:18px;color:var(--grey);text-align:right;flex:none}
 .rs-count{font-variant-numeric:tabular-nums}
-.rs-sk{position:relative;overflow:hidden;background-color:var(--paper);background-image:var(--hatch);border-radius:var(--r-ctl)}
-.rs-sk.rs-sk-dot{border-radius:var(--blob)}
-.rs-sk-line{height:10px}
-.rs-sk-meta{width:64px}
-.rs-orphan{margin:6px 12px 0;font-weight:bold}
-.rs-card.rs-loading{border-color:var(--ash)}
-/* ---- buttons ---- */
-.rs-row{display:flex;gap:12px;margin-top:12px}
-.rs-btn{border:2px solid var(--ink);border-radius:var(--r-ctl);font-weight:bold;font-size:var(--fs-m);line-height:1.3;cursor:pointer;
-  padding:10px 8px;min-height:var(--hp);box-shadow:var(--sh-ctl);flex:1 1 0;min-width:0;display:inline-flex;align-items:center;justify-content:center;gap:8px;text-align:center;
-  background:var(--white);color:var(--ink);position:relative;overflow:hidden;isolation:isolate;
-  transition:transform .28s var(--rs-spring),box-shadow .2s var(--rs-out),opacity .25s}
-.rs-row>.rs-btn:nth-child(even){border-radius:var(--r-ctl2)}
-.rs-btn:active{transform:translate(1px,1px)}
-.rs-btn svg{flex:none;width:auto}
-.rs-btn-primary,.rs-btn-danger{background:var(--ink);color:var(--white);box-shadow:var(--sh-dk)}
-@media(hover:hover){.rs-btn-primary:hover,.rs-btn-danger:hover{box-shadow:4px 4px 0 var(--steel)}}
-.rs-btn-ghost{background:var(--white);color:var(--ink)}
-.rs-btn:disabled,.rs-btn[aria-disabled="true"]{background:var(--white) var(--hatch);color:var(--graphite);border-style:dashed;border-color:var(--steel);box-shadow:none;cursor:not-allowed;transform:none}
-.rs-row.rs-three{display:grid;grid-template-columns:1fr 1.35fr 1fr;gap:10px}
-.rs-ctas{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.rs-cta.rs-cta-wide{display:flex;width:100%;margin-top:12px;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:center;gap:0 8px;min-height:41px;height:auto;padding:4px 14px}
-.rs-cta.rs-cta-wide svg{width:24px;height:19px;flex:none}
-.rs-cta{flex-direction:column;gap:4px;padding:12px 8px 10px;min-height:126px;background:var(--mist);color:var(--ink);box-shadow:var(--sh-ctl);font-size:var(--fs-m);
-  transition:transform .3s var(--rs-spring),box-shadow .2s var(--rs-out)}
-.rs-cta:nth-child(even){border-radius:var(--r-ctl2)}
-@media(hover:hover){.rs-cta:hover{box-shadow:4px 4px 0 var(--ink);transform:translate(-1px,-1px)}}
-.rs-cta::after{content:attr(data-sub);font-size:var(--fs-s);font-weight:normal;color:var(--graphite)}
-.rs-cta[data-sub=""]::after{display:none}
-.rs-cta:disabled{background:var(--white) var(--hatch);border:2px dashed var(--steel);color:var(--graphite);box-shadow:none;transform:none;cursor:not-allowed}
-.rs-cta:disabled svg [stroke="#1a1a1a"]{stroke:var(--graphite)}   /* tile art: ink strokes turn graphite when disabled (no opacity fading) */
-.rs-foot-meta{display:flex;justify-content:flex-end;margin-top:6px}
-.rs-textbtn{border:none;background:none;color:var(--ink);font-weight:bold;font-size:var(--fs-s);text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px;cursor:pointer;padding:6px 8px;min-height:36px;border-radius:0;white-space:nowrap;transition:transform var(--rs-dur) var(--rs-ease)}
-@media(hover:hover){.rs-textbtn:not(:disabled):not([aria-disabled="true"]):hover{transform:translate(-1px,-1px)}}
-.rs-textbtn:disabled{color:var(--graphite);cursor:not-allowed;background:none}
+.rs-sk{position:relative;overflow:hidden;background:var(--off);border-radius:3px}
+.rs-ic.rs-sk.rs-sk-dot{width:16px;height:6px;border-radius:3px}
+.rs-sk-line{height:6px}
+.rs-orphan{margin:0 0 12px;padding:10px 12px;border-radius:10px;background:var(--warn-bg);color:var(--warn-fg);font-weight:normal}
+/* ---- buttons: tonal by default, green primary, outlined ghost ---- */
+.rs-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.rs-btn{flex:1 1 0;min-width:0;min-height:var(--hp);box-sizing:border-box;margin:0;padding:6px 10px;border:1px solid transparent;border-radius:var(--r-ctl);
+  font-weight:600;font-size:var(--fs-s);line-height:18px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;text-align:center;
+  background:var(--tint);color:var(--green);position:relative;transition:background-color .15s,color .15s,border-color .15s,transform .12s,box-shadow .15s}
+/* a button is always one line: when two don't fit side by side, the row wraps */
+.rs-row>.rs-btn{white-space:nowrap;flex:1 1 auto;min-width:min-content;padding-left:8px;padding-right:8px}
+.rs-btn svg{flex:none}
+.rs-btn-primary{background:var(--green);color:var(--white)}
+.rs-btn-ghost{background:transparent;color:var(--ink);border-color:var(--ctl)}
+@media(hover:hover){
+.rs-btn:not(:disabled):not([aria-disabled="true"]):hover{background:var(--tint-h);transform:translateY(-1px);box-shadow:var(--sh-lift)}
+.rs-btn-primary:not(:disabled):not([aria-disabled="true"]):hover{background:var(--green-h)}
+.rs-btn-ghost:not(:disabled):not([aria-disabled="true"]):hover{background:var(--quiet);transform:none;box-shadow:none}}
+.rs-btn:not(:disabled):not([aria-disabled="true"]):active,.rs-btn.rs-pressed{transform:scale(.95)!important;box-shadow:none!important}
+.rs-btn:disabled,.rs-btn[aria-disabled="true"]{background:var(--off);color:var(--grey);border-color:transparent;box-shadow:none;cursor:not-allowed;transform:none}
+.rs-ctas{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.rs-cta{background:var(--green);color:var(--white);font-size:var(--fs-m)}
+.rs-cta::after{content:attr(data-sub);font-size:var(--fs-xs);line-height:14px;font-weight:normal;opacity:.92}
+.rs-cta.rs-cta-wide{display:flex;width:100%;margin-top:8px;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:center;gap:0 8px;min-height:48px;height:auto;padding:6px 10px;
+  background:var(--tint);color:var(--green)}
+.rs-cta.rs-cta-wide svg{width:28px;height:28px;flex:none}
+@media(hover:hover){.rs-cta:not(:disabled):not([aria-disabled="true"]):hover{background:var(--green-h)}
+  .rs-cta.rs-cta-wide:not(:disabled):not([aria-disabled="true"]):hover{background:var(--tint-h)}}
+.rs-cta:disabled,.rs-cta[aria-disabled="true"],.rs-cta.rs-cta-wide:disabled,.rs-cta.rs-cta-wide[aria-disabled="true"]{background:var(--off);color:var(--grey);cursor:not-allowed;transform:none;box-shadow:none}
+.rs-cta:disabled::after,.rs-cta[aria-disabled="true"]::after{color:var(--grey)}
+.rs-panel .rs-cta.rs-preparing{cursor:progress}
+.rs-foot-meta{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-start;margin:4px 0 -8px -8px}
+.rs-foot-meta .rs-muted{margin:0}
+.rs-textbtn{min-height:36px;box-sizing:border-box;margin:0;padding:0 8px;border:0;border-radius:var(--r-ctl);background:transparent;color:var(--green);
+  font-weight:600;font-size:var(--fs-s);line-height:18px;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;gap:8px;white-space:nowrap;transition:background-color .15s,transform .12s}
+@media(hover:hover){.rs-textbtn:not(:disabled):not([aria-disabled="true"]):hover{background:var(--quiet)}}
+.rs-textbtn:not(:disabled):not([aria-disabled="true"]):active{transform:scale(.95)}
+.rs-textbtn:disabled,.rs-textbtn[aria-disabled="true"]{color:var(--grey);cursor:not-allowed;background:none}
 /* ---- callouts ---- */
-.rs-callout{display:flex;gap:10px;align-items:flex-start;border:2px solid var(--ink);border-radius:var(--r-card);padding:9px 12px;font-size:12.5px;line-height:1.5;margin:10px 0;background:var(--paper);animation:rs-rise .38s var(--rs-out) .08s backwards}
-.rs-callout svg{flex:none;margin-top:1px}
+.rs-callout{display:flex;gap:8px;align-items:flex-start;border:0;border-radius:var(--r-ctl);padding:10px 12px;font-size:var(--fs-s);line-height:18px;margin:12px 0;
+  background:var(--page);color:var(--ink);animation:rs-rise .36s var(--rs-out) both}
+.rs-callout svg{flex:none;width:20px;height:20px;margin-top:-1px}
 .rs-callout>div{min-width:0;overflow-wrap:anywhere}
-.rs-callout.bad{background:var(--white);border-color:var(--rs)}
-.rs-callout b{font-weight:bold}
-.rs-callout-h{font-weight:bold;font-size:13.5px;margin-bottom:2px}
-.rs-fivehint{margin:0 0 12px}
-.rs-fivehint.rs-hint-ok{display:flex;gap:8px;align-items:center;font-size:var(--fs-s);font-weight:bold}
-.rs-heads{display:grid;grid-template-columns:1fr 1fr;gap:3px 10px;margin:6px 0 4px}
-.rs-head{display:flex;align-items:center;gap:6px;font-size:var(--fs-s)}
-.rs-head.on{font-weight:bold}
-.rs-head.off{color:var(--graphite)}
-.rs-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.rs-callout[data-pp-kind="warn"]{background:var(--warn-bg);color:var(--warn-fg)}
+.rs-callout.bad{background:var(--del-bg);color:var(--del-fg)}
+.rs-callout.ok{background:var(--add-bg);color:var(--add-fg)}
+.rs-callout b{font-weight:600}
+.rs-callout-h{font-weight:600;font-size:var(--fs-m);margin-bottom:2px}
 /* ---- import ---- */
-.rs-dropzone{display:flex;flex-direction:column;align-items:center;gap:8px;width:100%;box-sizing:border-box;border:2px dashed var(--ink);border-radius:var(--r-card);
-  padding:20px 16px 18px;text-align:center;cursor:pointer;background:var(--paper) var(--hatch);transition:transform .3s var(--rs-spring)}
-@media(hover:hover){.rs-dropzone:hover{background-color:var(--white);transform:scale(1.015)}}
-.rs-dropzone.over{border-style:solid;background:var(--mist);transform:scale(1.04) rotate(-.6deg)}
-.rs-dz-title{font-weight:bold;font-size:var(--fs-l)}
-.rs-dz-sub{font-size:var(--fs-s);font-weight:bold;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px}
-.rs-pills{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:14px 0 4px}
-.rs-pill{font-size:var(--fs-xs);font-weight:bold;letter-spacing:.02em;padding:2px 9px;background:var(--white);border:2px solid var(--ink);border-radius:var(--r-ctl)}
-.rs-pill:nth-child(even){border-radius:var(--r-ctl2)}
-.rs-detected{display:block;font-size:var(--fs-s);line-height:1.5;margin:-4px 0 10px}
-.rs-detected b{font-weight:bold}
-/* inline-block pills (1.3 + 1.5px margin) keep the old 25px line pitch and 3px gap between wrapped pills */
-.rs-detected .rs-pill{display:inline-block;vertical-align:middle;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere;font-size:var(--fs-xs);line-height:1.3;padding:2px 9px;margin:1.5px 0}
-.rs-diff{border:0;border-bottom:2px dashed var(--ash);border-radius:0;padding:9px 2px;margin:0;background:none}
-.rs-diff-h{display:flex;align-items:center;gap:8px}
-.rs-diff-dot{font-weight:bold;width:14px;flex:none}
-.rs-diff-name{flex:1;font-weight:bold;font-size:var(--fs-m)}
-.rs-same .rs-diff-name{color:var(--graphite)}
-.rs-diff-n{margin-left:auto;font-size:var(--fs-s);display:flex;gap:4px;align-items:center;flex:none}
-.rs-same .rs-diff-n{color:var(--graphite)}
-.rs-plus{font-weight:bold;background:var(--mist);border-radius:var(--r-ctl);padding:1px 6px}
-.rs-minus{color:var(--graphite);text-decoration:line-through;padding:1px 4px}
-.rs-diff-note{font-size:var(--fs-s);color:var(--graphite);margin:4px 0 0 22px}
-.rs-view-changes{border:none;background:none;padding:2px 0 0 22px;font-size:var(--fs-s);font-weight:bold;color:var(--ink);text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px;cursor:pointer;min-height:24px}
-.rs-diff-pre{margin:6px 0 2px;background:var(--paper);border:2px solid var(--ink);border-radius:var(--r-card);padding:7px 9px;font-size:var(--fs-xs);line-height:1.5;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-word}
-.rs-dl-add{background:var(--mist);font-weight:bold;padding:0 3px}
-.rs-dl-del{color:var(--graphite);text-decoration:line-through}
-.rs-dl-more{color:var(--steel)}
-.rs-notes{margin:10px 0 2px;display:flex;flex-direction:column;gap:6px}
+.rs-dropzone{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;width:100%;min-height:132px;box-sizing:border-box;margin:0;
+  border:1.5px dashed var(--field);border-radius:var(--r-ctl);padding:16px 12px;text-align:center;cursor:pointer;background:var(--page);color:var(--ink);
+  font-size:var(--fs-m);line-height:20px;transition:background-color .15s,border-color .15s,transform .12s}
+.rs-dropzone svg{display:block;flex:none;width:48px;height:48px;color:var(--green)}
+@media(hover:hover){.rs-dropzone:not(:disabled):not([aria-disabled="true"]):hover{background:var(--quiet)}}
+.rs-dropzone.over{border-color:transparent;background:var(--tint)}
+.rs-dropzone:disabled,.rs-dropzone[aria-disabled="true"]{border-color:var(--ctl);background:var(--off);color:var(--grey);cursor:not-allowed}
+.rs-dropzone:disabled svg,.rs-dropzone[aria-disabled="true"] svg{color:var(--grey)}
+.rs-dz-title{font-weight:normal;font-size:var(--fs-m)}
+.rs-diff-dot{width:22px;flex:none;text-align:center;font-weight:normal;color:var(--grey)}
+.rs-diff-name{flex:1;min-width:0;font-weight:normal;font-size:var(--fs-m);overflow-wrap:anywhere}
+.rs-diff-n{margin-left:auto;font-size:var(--fs-s);line-height:18px;display:flex;gap:6px;align-items:center;flex:none;color:var(--grey)}
+.rs-plus{font-weight:normal;color:var(--green);background:none;padding:0}
+.rs-minus{color:var(--red);text-decoration:none;padding:0}
+.rs-diff-note{font-size:var(--fs-s);line-height:18px;color:var(--grey);margin:0 0 4px 32px}
+.rs-view-changes{min-height:32px;box-sizing:border-box;margin:0 0 0 24px;padding:0 8px;border:0;border-radius:var(--r-ctl);background:transparent;color:var(--green);
+  font-size:var(--fs-s);line-height:18px;font-weight:600;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center;transition:background-color .15s}
+@media(hover:hover){.rs-view-changes:hover{background:var(--quiet)}}
+.rs-diff-pre{margin:4px 0 8px;background:var(--page);border:0;border-radius:var(--r-ctl);padding:0;font-size:var(--fs-s);line-height:18px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.rs-dl-add{background:var(--add-bg);color:var(--add-fg);font-weight:normal;padding:7px 10px}
+.rs-dl-del{background:var(--del-bg);color:var(--del-fg);text-decoration:none;padding:7px 10px}
+.rs-dl-more{color:var(--grey);padding:7px 10px}
+.rs-notes{margin:12px 0 2px;display:flex;flex-direction:column;gap:8px}
 .rs-notes .rs-callout{margin:0}
-.rs-line{display:flex;align-items:center;gap:10px;padding:8px 2px;border-bottom:2px dashed var(--ash);animation:rs-rise .36s var(--rs-out) backwards;animation-delay:var(--rs-d,0s)}
-.rs-line:last-of-type{border-bottom:none}
-.rs-line-dot{width:20px;height:20px;flex:none;display:grid;place-items:center;font-size:var(--fs-xs);font-weight:bold;border-radius:var(--blob);box-sizing:border-box;animation:rs-popin .55s var(--rs-out) backwards;animation-delay:calc(var(--rs-d,0s) + .18s)}
-.rs-line-dot.ok{background:var(--ink);color:var(--white)}
-.rs-line-dot.bad{border:2px solid var(--ink);background:var(--white)}
-.rs-line-dot.warn{border:2px solid var(--ink);background:var(--white)}
-.rs-line-dot.skip{border:2px dashed var(--steel);color:var(--graphite)}
-.rs-line-dot.bullet{width:10px;height:10px;background:var(--ink)}
-.rs-line-dot.bullet.alt{background:var(--white);border:2px solid var(--ink)}
+.rs-line{display:flex;align-items:center;gap:10px;min-height:36px;padding:4px 0;border:0;box-sizing:border-box;animation:rs-rise .36s var(--rs-out) both;animation-delay:var(--rs-d,0s)}
+.rs-line-dot{position:relative;width:20px;height:20px;flex:none;display:grid;place-items:center;box-sizing:border-box;border-radius:50%;font-size:var(--fs-xs);line-height:1;font-weight:600;color:var(--field)}
+.rs-line-dot.ok{font-size:0;color:var(--green)}
+.rs-line-dot.bad{background:var(--del-bg);color:var(--red)}
+.rs-line-dot.warn{background:var(--warn-bg);color:var(--warn-fg)}
+.rs-line-dot.skip{color:var(--field);font-size:var(--fs-m)}
+.rs-line-dot.bullet{width:20px;height:20px;background:none}
+.rs-line-dot.bullet::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--field)}
+.rs-line-dot.bullet.alt::before{background:none;box-sizing:border-box;border:1.5px solid var(--field)}
 .rs-line-body{flex:1;min-width:0}
-.rs-line-label{font-weight:bold;font-size:var(--fs-m);overflow-wrap:anywhere}
-.rs-line-meta{color:var(--steel);font-size:var(--fs-s);text-align:right;max-width:58%;line-height:1.4;overflow-wrap:anywhere}
-.rs-line-sub{font-size:var(--fs-s);color:var(--graphite);line-height:1.45;overflow-wrap:anywhere}
-.rs-line.skip .rs-line-label{color:var(--graphite)}
-.rs-donehead{display:flex;align-items:center;gap:12px;margin-bottom:6px}
-.rs-donehead-t{font-size:var(--fs-l);font-weight:bold;line-height:1.3;overflow-wrap:anywhere}
-.rs-donehead-s{font-size:var(--fs-s);color:var(--graphite)}
-.rs-choices{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:4px 0 0;border:none;padding:0}
-.rs-choice{display:flex;align-items:center;gap:8px;font-size:var(--fs-s);padding:7px 10px;min-height:var(--h);box-sizing:border-box;border:2px solid var(--ink);border-radius:var(--r-ctl);background:var(--white);cursor:pointer}
-.rs-choice:nth-child(even){border-radius:var(--r-ctl2)}
-.rs-choice input{accent-color:var(--ink);margin:0;width:15px;height:15px;flex:none}
-.rs-choice:has(input:checked){background:var(--mist);font-weight:bold}
+.rs-line-label{font-weight:normal;font-size:var(--fs-m);overflow-wrap:anywhere}
+.rs-line-meta{color:var(--grey);font-size:var(--fs-s);text-align:right;max-width:58%;line-height:18px;overflow-wrap:anywhere}
+.rs-line-sub{font-size:var(--fs-s);color:var(--grey);line-height:18px;overflow-wrap:anywhere}
+.rs-line.skip .rs-line-label{color:var(--grey)}
+.rs-donehead{display:flex;align-items:center;gap:10px;margin-bottom:8px}
+.rs-donehead>svg{flex:none;width:24px;height:24px}
+.rs-donehead-t{font-size:var(--fs-l);font-weight:600;line-height:22px;overflow-wrap:anywhere}
+.rs-donehead-s{font-size:var(--fs-s);line-height:18px;color:var(--grey)}
+.rs-choices{border:none;padding:0}
+.rs-choice{display:flex;align-items:center;box-sizing:border-box;border-radius:var(--r-ctl);cursor:pointer;transition:background-color .15s,border-color .15s}
+.rs-choice input{accent-color:var(--green);margin:0;width:16px;height:16px;flex:none}
 /* ---- find ---- */
 .rs-field{margin:0 0 12px}
-.rs-flabel{display:block;font-size:12.5px;font-weight:bold;margin:0 0 5px 4px}
-.rs-input{width:100%;box-sizing:border-box;height:var(--h);padding:0 12px;border:2px solid var(--ink);border-radius:var(--r-ctl);background:var(--white);color:var(--ink);font-size:var(--fs-m);outline:none}
-.rs-input::placeholder{color:var(--steel)}
-.rs-input:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
-.rs-toast.rs-toast-info{box-shadow:var(--sh-dk)}
-.rs-inline-toast{margin:0 0 10px!important}
-.rs-cta-l{display:block}
-@media (max-width:440px){.rs-cta-l{min-height:2.6em;display:flex;align-items:center;justify-content:center}
-  .rs-phead:has(.rs-links:not([hidden])) .rs-trust-t{display:none}}
-.rs-findrow{position:relative}
-.rs-findrow .rs-input{padding-right:112px}
-.rs-findnav{position:absolute;right:6px;top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:2px}
-.rs-iconbtn{width:30px;height:30px;border:none;background:transparent;border-radius:var(--r-ctl);cursor:pointer;color:var(--ink);text-align:center;display:grid;place-items:center}
-@media(hover:hover){.rs-iconbtn:hover{background:var(--mist)}}
-.rs-iconbtn:disabled{background:var(--white) var(--hatch);border:2px dashed var(--steel);color:var(--graphite);box-shadow:none;transform:none;cursor:not-allowed}
-.rs-counter{min-width:40px;text-align:right;padding-right:4px;font-size:var(--fs-s);color:var(--graphite);font-variant-numeric:tabular-nums}
-.rs-result{font-size:var(--fs-m)}
-.rs-result-h{font-weight:bold;margin:14px 0 2px;font-size:var(--fs-m)}
-.rs-result-h .rs-hl{background:var(--mist);padding:1px 5px;border-radius:var(--r-ctl)}
-.rs-result-empty{color:var(--graphite);margin:12px 0 0;font-size:12.5px}
-/* ---- toasts ---- */
-/* bottom-right beside the launcher: intentionally differs from spec §6.24 (bottom-centre), a documented product decision */
-.rs-toasts{position:fixed;right:22px;bottom:94px;max-width:calc(100vw - 44px);z-index:2147483647;display:flex;flex-direction:column;gap:8px;align-items:flex-end}
-.rs-toast{display:flex;align-items:center;gap:9px;line-height:1.4;background:var(--white);border:2px solid var(--ink);border-radius:var(--r-card);
-  padding:8px 13px;box-shadow:none;font-size:var(--fs-s);font-weight:bold;color:var(--ink);animation:rs-toast-in .55s var(--rs-spring);box-sizing:border-box;min-height:62px;position:relative;overflow:hidden}
-.rs-tic{width:20px;height:20px;flex:none;display:block;animation:rs-popin .5s var(--rs-out) .12s backwards}
-.rs-undo{margin-left:4px;cursor:pointer;font-weight:bold;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px}
-/* ---- a11y + small windows ---- */
-.rs-launcher:focus-visible,.rs-x:focus-visible,.rs-btn:focus-visible,.rs-textbtn:focus-visible,.rs-iconbtn:focus-visible,
-.rs-dropzone:focus-visible,.rs-view-changes:focus-visible,.rs-linkic:focus-visible,.rs-mp-keys-d>summary:focus-visible,
-.rs-choice:has(input:focus-visible),.rs-mp-consent:has(input:focus-visible){outline:2px solid var(--ink);outline-offset:2px}
-.rs-tab:focus-visible{outline:2px solid var(--ink);outline-offset:-2px;border-radius:0}
-@media (max-height:620px){.rs-trust-t{display:none}.rs-cta{min-height:96px}.rs-cta svg{width:44px;height:34px}}
-@media (max-height:560px){.rs-cta:not(.rs-cta-wide){min-height:76px;padding:8px 6px 7px;gap:2px}.rs-cta:not(.rs-cta-wide) svg{width:32px;height:25px}.rs-cta.rs-cta-wide{min-height:37px;margin-top:8px}}
-@media (max-height:560px){.rs-panel{overflow-y:auto;overscroll-behavior:contain}.rs-panel>.rs-body{flex:none;overflow:visible}.rs-panel>.rs-foot{position:sticky;bottom:0;z-index:1}.rs-panel.rs-foot-free>.rs-foot{position:static}}
-@media (max-height:420px){.rs-panel .rs-foot{padding-top:7px;padding-bottom:7px}.rs-cta:not(.rs-cta-wide){min-height:40px}.rs-cta:not(.rs-cta-wide)::after{display:none}.rs-foot-meta .rs-textbtn{min-height:28px;padding:2px 8px}}
-@media (max-height:480px){.rs-phead{min-height:34px;padding-top:2px}.rs-x{width:36px;height:36px}.rs-tab{min-height:34px;padding:6px 4px 8px}.rs-foot{padding:9px 14px 9px}.rs-cta:not(.rs-cta-wide){min-height:48px;padding:6px 6px}.rs-cta:not(.rs-cta-wide) svg{display:none}.rs-cta.rs-cta-wide{min-height:35px;margin-top:6px}.rs-foot-meta{margin-top:2px}}
-/* ---- motion system: paper, ink and springs (all off under reduced-motion) ---- */
-@keyframes rs-in{0%{opacity:0;transform:translate(22px,34px) scale(.8) rotate(3.5deg)}55%{opacity:1;transform:translate(-2px,-4px) scale(1.018) rotate(-.7deg)}78%{transform:translate(1px,1px) scale(.996) rotate(.25deg)}100%{opacity:1;transform:none}}
-.rs-panel.rs-enter{animation:rs-in .6s var(--rs-out)}
-@keyframes rs-rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.rs-flabel{display:block;font-size:var(--fs-s);line-height:18px;font-weight:600;margin:0 0 6px;color:var(--ink);text-transform:none;letter-spacing:normal}
+.rs-input{width:100%;box-sizing:border-box;height:var(--h);margin:0;padding:0 12px;border:1px solid var(--field);border-radius:var(--r-ctl);background:var(--white);color:var(--ink);font-size:var(--fs-m);outline:none}
+.rs-input::placeholder{color:var(--grey)}
+.rs-input:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+.rs-findnav{display:flex;align-items:center}
+.rs-iconbtn{width:32px;height:32px;flex:none;margin:0;padding:0;border:0;background:transparent;border-radius:var(--r-ctl);cursor:pointer;color:var(--ink);display:flex;align-items:center;justify-content:center;transition:background-color .15s,transform .12s}
+@media(hover:hover){.rs-iconbtn:not(:disabled):hover{background:var(--quiet)}}
+.rs-iconbtn:not(:disabled):active{transform:scale(.95)}
+.rs-iconbtn:disabled{background:transparent;color:var(--field);cursor:not-allowed}
+.rs-counter{min-width:40px;text-align:right;padding-right:4px;font-size:var(--fs-s);color:var(--grey);font-variant-numeric:tabular-nums}
+.rs-result-h{font-weight:600;margin:12px 0 4px;font-size:var(--fs-l);line-height:22px}
+.rs-result-empty{color:var(--grey);margin:12px 0 0;font-size:var(--fs-s);line-height:18px}
+/* ---- toasts: dark, beside the open card or beside the dock ---- */
+.rs-toasts{position:fixed;right:var(--pp-card-right);top:var(--pp-top);max-width:calc(100vw - var(--pp-card-right) - 12px);z-index:2147483646;display:flex;flex-direction:column;gap:8px;align-items:flex-end;box-sizing:border-box}
+.rs-toasts.rs-toasts-top{align-items:stretch}
+.rs-toast{display:flex;align-items:center;gap:8px;box-sizing:border-box;max-width:100%;padding:10px 14px;border:0;border-radius:12px;background:var(--ink);color:var(--white);
+  font-size:var(--fs-s);line-height:18px;font-weight:normal;box-shadow:var(--sh);position:relative;animation:rs-rise .36s var(--rs-out) both}
+.rs-toast>span:not(.rs-undo){min-width:0;overflow-wrap:anywhere}
+.rs-tic{width:18px;height:18px;flex:none;display:block;color:#9FDCC8}
+.rs-toast.rs-toast-info .rs-tic{color:#FFD08A}
+.rs-undo{flex:none;margin-left:auto;padding:2px 8px;border-radius:6px;cursor:pointer;font-weight:600;text-decoration:none;color:#9FDCC8;white-space:nowrap}
+button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
+@media(hover:hover){.rs-callout .rs-undo:hover{background:rgba(23,33,30,.08)}}
+/* ---- focus + small windows ---- */
+.rs-tab:focus-visible,.rs-x:focus-visible,.rs-btn:focus-visible,.rs-textbtn:focus-visible,.rs-iconbtn:focus-visible,
+.rs-dropzone:focus-visible,.rs-view-changes:focus-visible,.rs-linkic:focus-visible,.rs-mp-keys-d>summary:focus-visible,.rs-wt>summary:focus-visible,.rs-undo:focus-visible,
+.rs-choice:has(input:focus-visible),.rs-mp-consent:has(input:focus-visible){outline:2px solid var(--green);outline-offset:2px}
+.rs-title:focus-visible,.rs-donehead-t:focus-visible,.rs-callout-h:focus-visible{outline:2px solid var(--green);outline-offset:2px;border-radius:4px}
+@media (max-width:420px){.rs-top{padding:16px 16px 0}.rs-body{padding-left:16px;padding-right:16px}.rs-foot{padding-left:16px;padding-right:16px}.rs-linkic{width:24px}}
+@media (max-width:350px){.rs-panel .rs-links{display:none}}
+@media (max-height:560px){.rs-panel{overflow-y:auto;overscroll-behavior:contain;scroll-padding-top:56px}.rs-panel>.rs-top{position:sticky;top:0;z-index:2;background:var(--white)}.rs-panel>.rs-body{flex:none;overflow:visible}.rs-panel>.rs-foot{position:sticky;bottom:0;z-index:1}.rs-panel.rs-foot-free>.rs-foot{position:static}
+  .rs-dropzone{min-height:96px}}
+@media (max-height:480px){.rs-top{padding-top:12px}.rs-phead{margin-bottom:8px}.rs-foot{padding-top:8px;padding-bottom:12px}.rs-cta.rs-cta-wide{min-height:40px;margin-top:6px}.rs-foot-meta{margin-top:0}}
+@media (max-height:420px){.rs-foot-meta .rs-textbtn{min-height:28px}}
+/* ---- motion (all off under reduced-motion) ---- */
+@keyframes rs-in{from{opacity:0;transform:translateX(18px) scale(.96)}}
+.rs-panel.rs-enter{animation:rs-in .34s var(--rs-out) both}
+@keyframes rs-rise{from{opacity:0;transform:translateY(10px)}}
 @keyframes rs-fade{from{opacity:.2}to{opacity:1}}
-@keyframes rs-slide-r{from{opacity:0;transform:translateX(30px)}to{opacity:1;transform:none}}
-@keyframes rs-slide-l{from{opacity:0;transform:translateX(-30px)}to{opacity:1;transform:none}}
-@keyframes rs-sheet{0%{opacity:0;transform:translateY(-18px) rotate(var(--rs-r,-2.5deg)) scale(.97)}60%{opacity:1;transform:translateY(2px) rotate(calc(var(--rs-r,-2.5deg) * -.3))}100%{opacity:1;transform:none}}
 @keyframes rs-draw{to{stroke-dashoffset:0}}
-@keyframes rs-popin{0%{transform:scale(.3) rotate(-25deg);opacity:0}55%{transform:scale(1.25) rotate(6deg);opacity:1}80%{transform:scale(.94)}100%{transform:none;opacity:1}}
-@keyframes rs-twinkle{0%,100%{transform:none;opacity:1}50%{transform:scale(1.8) rotate(90deg);opacity:.75}}
-@keyframes rs-shake{0%,100%{transform:none}15%{transform:translateX(-6px) rotate(-7deg)}30%{transform:translateX(6px) rotate(6deg)}45%{transform:translateX(-4px) rotate(-4deg)}60%{transform:translateX(4px) rotate(3deg)}80%{transform:translateX(-2px)}}
-@keyframes rs-bob{0%,100%{transform:none}50%{transform:translateY(-5px)}}
-@keyframes rs-dive{0%,100%{transform:none}45%{transform:translateY(9px)}}
+@keyframes rs-popin{from{opacity:0;transform:scale(.3)}}
+@keyframes rs-shake{0%,100%{transform:none}20%{transform:translateX(-3px)}40%{transform:translateX(3px)}60%{transform:translateX(-2px)}80%{transform:translateX(2px)}}
 @keyframes rs-spin{to{transform:rotate(360deg)}}
-@keyframes rs-hello{0%,100%{transform:none}20%{transform:rotate(-4deg) scale(1.04)}40%{transform:rotate(3.5deg) scale(1.04)}60%{transform:rotate(-2deg)}80%{transform:rotate(1deg)}}
-@keyframes rs-hello-star{from{transform:none}to{transform:rotate(360deg) scale(1)}}
-@keyframes rs-timer{to{transform:scaleX(0)}}
-@keyframes rs-shine{from{opacity:1;background-position:0 0}to{opacity:0;background-position:22.62px 0}}
-@keyframes rs-march{to{stroke-dashoffset:-24}}
-@keyframes rs-catch{0%,100%{transform:none}12%{transform:scale(1.06) rotate(-1deg)}30%{transform:none}}
-@keyframes rs-breathe{0%,100%{opacity:.55}50%{opacity:1}}
-/* overlay layer for bursts, confetti and flying files */
-.rs-fx{position:fixed;inset:0;pointer-events:none;z-index:2147483647}
-.rs-fx-ray{position:fixed;width:3px;height:10px;border-radius:2px;background:var(--ink);pointer-events:none;display:block}
-.rs-fx-bit{position:fixed;margin:-4px 0 0 -4px;pointer-events:none;display:block}
-.rs-fx-rect{width:6px;height:11px;border-radius:1px}
-.rs-fx-dot{width:8px;height:8px;border-radius:50%}
-.rs-fx-star svg,.rs-fx-squig svg{display:block}
-.rs-fx-file{position:fixed;width:30px;height:30px;pointer-events:none;display:block;filter:drop-shadow(2px 2px 0 var(--ink))}
-/* screen changes inside an open panel: slide toward the chosen tab, or cross-fade */
-.rs-panel.rs-swap .rs-body,.rs-panel.rs-swap .rs-foot{animation:rs-fade .22s ease-out}
-.rs-panel.rs-swap.rs-dir-r .rs-body,.rs-panel.rs-swap.rs-dir-r .rs-foot{animation:rs-slide-r .38s var(--rs-out)}
-.rs-panel.rs-swap.rs-dir-l .rs-body,.rs-panel.rs-swap.rs-dir-l .rs-foot{animation:rs-slide-l .38s var(--rs-out)}
-/* buttons: lift on hover, squash-and-stamp into the paper on press */
-@media(hover:hover){.rs-btn-primary:not(:disabled):not([aria-disabled="true"]):hover,.rs-btn-danger:not(:disabled):hover{transform:translate(-1px,-1px);box-shadow:4px 4px 0 var(--steel)}
-  .rs-btn-ghost:not(:disabled):not([aria-disabled="true"]):hover{transform:translate(-1px,-1px);box-shadow:4px 4px 0 var(--ink)}}
-.rs-btn:not(:disabled):not([aria-disabled="true"]):active,.rs-cta:not(:disabled):active{transform:translate(3px,3px) scale(.97,.94);box-shadow:0 0 0 var(--ink);transition-duration:.06s}
-/* press feedback that also shows on a quick trackpad tap or a key press (:active alone is too brief):
-   the button stamps into the paper (shadow collapses), its icon squashes, an ink ripple spreads from the
-   touch point, and on release it springs back past its rest position */
-.rs-btn.rs-pressed,.rs-cta.rs-pressed{transform:translate(3px,3px) scale(.97,.94)!important;box-shadow:0 0 0 var(--ink)!important;transition-duration:.06s!important}
-.rs-cta.rs-cta-wide.rs-pressed{transform:translate(3px,3px) scale(.985,.9)!important}
-.rs-cta svg{transition:transform .25s var(--rs-spring)}
-.rs-cta.rs-pressed svg{transform:scale(.88,.84);transition-duration:.06s}
-.rs-panel .rs-btn.rs-popped,.rs-panel .rs-cta.rs-popped{animation:none}
-.rs-panel .rs-btn.rs-pop,.rs-panel .rs-cta.rs-pop{animation:rs-press-pop .46s var(--rs-spring)}
-.rs-panel .rs-cta.rs-cta-wide.rs-pop{animation:rs-press-pop-wide .46s var(--rs-spring)}
-@keyframes rs-press-pop{0%{transform:translate(3px,3px) scale(.97,.94)}55%{transform:translate(-1px,-2px) scale(1.02,1.04)}100%{transform:none}}
-@keyframes rs-press-pop-wide{0%{transform:translate(3px,3px) scale(.985,.9)}55%{transform:translate(-1px,-1px) scale(1.01,1.06)}100%{transform:none}}
-.rs-rip-wrap{position:absolute;inset:0;overflow:hidden;border-radius:inherit;pointer-events:none;z-index:-1}
-.rs-rip{position:absolute;width:10px;height:10px;margin:-5px 0 0 -5px;border-radius:50%;background:currentColor;opacity:.22;transform:scale(0);animation:rs-rip .55s var(--rs-out) forwards}
-@keyframes rs-rip{to{transform:scale(var(--rs-rip-s,30));opacity:0}}
-/* a tile that is preparing its download: moving hatch, so "working" is visible at a glance */
-.rs-panel .rs-cta.rs-preparing{cursor:progress;background-image:var(--hatch);background-size:11.31px 11.31px;animation:rs-hatch .9s linear infinite}
-@keyframes rs-hatch{to{background-position:11.31px 0}}
-.rs-panel .rs-cta.rs-preparing.rs-pop{animation:rs-press-pop .46s var(--rs-spring),rs-hatch .9s linear infinite}
-/* a button that just woke up: one pass of moving hatch under its label, then it fades */
-.rs-btn.rs-shine::after{content:"";position:absolute;inset:0;border-radius:inherit;background:var(--hatch);z-index:-1;animation:rs-shine .75s var(--rs-out) forwards;pointer-events:none}
-/* download tiles: pages fan out like a hand of cards; Magic Port's cube hops and its arrow orbits */
-@media(hover:hover){.rs-cta:not(:disabled):not([aria-disabled="true"]):hover{transform:translate(-1px,-1px);box-shadow:4px 4px 0 var(--ink)}}
-.rs-pg,.rs-pt{transform-box:view-box;transform-origin:29px 46px;transition:transform .5s var(--rs-spring)}
-@media(hover:hover){
-.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-pg1{transform:translate(-7px,1px) rotate(-11deg)}
-.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-pg2{transform:translate(-3.5px,-1px) rotate(-5.5deg)}
-.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-pg3{transform:translateY(-4px)}
-.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-pg4{transform:translate(3.5px,-1px) rotate(5.5deg)}
-.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-pg5{transform:translate(7px,1px) rotate(11deg)}
-.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-pt1{transform:translate(-6px,-1px) rotate(-10deg)}
-.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-pt2{transform:translate(6px,-2px) rotate(8deg)}}
-.rs-cube{transform-box:view-box;transform-origin:22px 26px;transition:transform .5s var(--rs-spring)}
-.rs-orbit{transform-box:view-box;transform-origin:22px 26px;transition:transform .8s var(--rs-out)}
-@media(hover:hover){
-.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-cube{transform:translateY(-4px) rotate(-10deg) scale(1.06)}
-.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-orbit{transform:rotate(360deg)}}
-.rs-spark{transform-box:fill-box;transform-origin:center}
-@media(hover:hover){.rs-cta:not(:disabled):not([aria-disabled="true"]):hover .rs-spark{animation:rs-twinkle .7s var(--rs-out) .15s}}
-.rs-ctas>.rs-cta{animation:rs-rise .45s var(--rs-spring) backwards}
-.rs-ctas>.rs-cta:nth-child(2){animation-delay:.07s}
-.rs-cta-wide{animation:rs-rise .45s var(--rs-spring) .14s backwards}
-/* lists: sheets of paper drop onto the stack; ticks pop and draw; chars roll up */
-.rs-card:not(.rs-loading){animation:rs-sheet .5s var(--rs-out) backwards;animation-delay:var(--rs-d,0s);transition:transform .3s var(--rs-spring)}
-.rs-card:nth-child(even){--rs-r:2.5deg}
-.rs-card:nth-child(2),.rs-line:nth-child(2){--rs-d:.05s}
-.rs-card:nth-child(3),.rs-line:nth-child(3){--rs-d:.1s}
-.rs-card:nth-child(4),.rs-line:nth-child(4){--rs-d:.15s}
-.rs-card:nth-child(5),.rs-line:nth-child(5){--rs-d:.2s}
-.rs-card:nth-child(6),.rs-line:nth-child(6){--rs-d:.25s}
-.rs-card:nth-child(7),.rs-line:nth-child(7){--rs-d:.3s}
-.rs-card:nth-child(n+8),.rs-line:nth-child(n+8){--rs-d:.35s}
-.rs-card:not(.rs-loading) .rs-ic svg{animation:rs-popin .55s var(--rs-out) backwards;animation-delay:calc(var(--rs-d,0s) + .18s)}
-.rs-drawp{stroke-dasharray:1;stroke-dashoffset:1;animation:rs-draw .4s var(--rs-out) forwards;animation-delay:calc(var(--rs-d,0s) + .38s)}
-.rs-card.rs-loading .rs-ic,.rs-card.rs-loading .rs-sk{animation:rs-breathe 1.1s ease-in-out infinite}
-/* results: the big mark pops and draws (confetti follows); a failure mark shakes */
-.rs-donehead svg{animation:rs-popin .6s var(--rs-out) backwards}
-.rs-donehead .rs-drawp{animation-delay:.35s;animation-duration:.5s}
-.rs-donehead svg.rs-shake{animation:rs-popin .45s var(--rs-out) backwards,rs-shake .6s ease-in-out .45s}
-/* "Porting Successful": the face draws itself, the smile follows, the eyes pop and blink once */
-@keyframes rs-blink{0%,100%{transform:none}50%{transform:scaleY(.1)}}
-.rs-smile{animation:rs-popin .6s var(--rs-out) backwards}
-.rs-smile circle{stroke-dasharray:1;stroke-dashoffset:1;animation:rs-draw .65s var(--rs-out) .15s forwards}
-.rs-smile path{stroke-dasharray:1;stroke-dashoffset:1;animation:rs-draw .45s var(--rs-out) .7s forwards}
-.rs-smile line{transform-box:fill-box;transform-origin:center;animation:rs-popin .4s var(--rs-out) .95s backwards,rs-blink .32s ease-in-out 2.1s}
-.rs-mp-success .rs-donehead-t{animation:rs-rise .55s var(--rs-spring) .55s backwards;font-size:17px}
-.rs-mp-success .rs-donehead-s{animation:rs-rise .5s var(--rs-out) .7s backwards}
-/* callouts, checkboxes, consent */
-.rs-mp-consent{transition:transform .3s var(--rs-spring)}
+@keyframes rs-march{to{stroke-dashoffset:-16}}
+/* screen changes inside an open card */
+.rs-panel.rs-swap .rs-body,.rs-panel.rs-swap .rs-foot{animation:rs-fade .2s ease-out}
+.rs-panel.rs-swap .rs-title{animation:rs-fade .2s ease-out}
+/* press feedback held long enough to see on a quick tap (ppWirePress) */
+/* export tiles: the icons move gently while the tile can be used */
+.rs-cta:not(:disabled):not([aria-disabled="true"]) .rs-m-five path{transform-box:fill-box;transform-origin:center;animation:rs-five 1.8s ease-in-out infinite}
+.rs-cta:not(:disabled):not([aria-disabled="true"]) .rs-m-five path:nth-child(2){animation-delay:.12s}
+.rs-cta:not(:disabled):not([aria-disabled="true"]) .rs-m-five path:nth-child(3){animation-delay:.24s}
+.rs-cta:not(:disabled):not([aria-disabled="true"]) .rs-m-five path:nth-child(4){animation-delay:.36s}
+.rs-cta:not(:disabled):not([aria-disabled="true"]) .rs-m-five path:nth-child(5){animation-delay:.48s}
+.rs-cta:not(:disabled):not([aria-disabled="true"]) .rs-m-lift{animation:rs-lift 1.6s ease-in-out infinite}
+.rs-cta:not(:disabled):not([aria-disabled="true"]) .rs-m-twk,.rs-spark{transform-box:fill-box;transform-origin:center}
+.rs-cta:not(:disabled):not([aria-disabled="true"]) .rs-m-twk{animation:rs-twk 1.8s ease-in-out infinite}
+.rs-cta:not(:disabled):not([aria-disabled="true"]) .rs-m-twk+.rs-m-twk{animation-delay:.35s}
+.rs-ctas>.rs-cta{animation:rs-rise .36s var(--rs-out) both}
+.rs-ctas>.rs-cta:nth-child(2){animation-delay:.03s}
+.rs-cta-wide{animation:rs-rise .36s var(--rs-out) .06s both}
+/* lists: rows rise in one after another; ticks draw */
+.rs-card:not(.rs-loading){animation:rs-rise .36s var(--rs-out) both;animation-delay:var(--rs-d,0s)}
+.rs-card:nth-child(2),.rs-line:nth-child(2){--rs-d:.03s}
+.rs-card:nth-child(3),.rs-line:nth-child(3){--rs-d:.06s}
+.rs-card:nth-child(4),.rs-line:nth-child(4){--rs-d:.09s}
+.rs-card:nth-child(5),.rs-line:nth-child(5){--rs-d:.12s}
+.rs-card:nth-child(6),.rs-line:nth-child(6){--rs-d:.15s}
+.rs-card:nth-child(7),.rs-line:nth-child(7){--rs-d:.18s}
+.rs-card:nth-child(n+8),.rs-line:nth-child(n+8){--rs-d:.24s}
+.rs-drawp{stroke-dasharray:1;stroke-dashoffset:1;animation:rs-draw .5s ease-out forwards;animation-delay:calc(var(--rs-d,0s) + .2s)}
+/* results: the mark pops, its tick draws; a failure mark shakes once */
+.rs-donehead svg{animation:rs-popin .45s var(--rs-spring) both}
+.rs-donehead svg.rs-shake{animation:rs-popin .45s var(--rs-spring) both,rs-shake .5s ease-in-out .45s}
+/* Magic Port: consent, lists, details */
 .rs-mp-keys{margin:8px 0}
-.rs-mp-consent-cb{margin:1px 0 0;width:18px;height:18px;flex:0 0 auto;cursor:pointer;accent-color:var(--ink)}
+.rs-callout.rs-mp-consent{align-items:center;color:var(--ink);cursor:default;transition:background-color .15s}
+.rs-mp-consent-cb{-webkit-appearance:none;appearance:none;position:relative;margin:0;width:20px;height:20px;flex:0 0 auto;box-sizing:border-box;border:1.5px solid var(--field);border-radius:var(--r-s);background:var(--white);cursor:pointer;transition:background-color .15s,border-color .15s}
+.rs-mp-consent-cb:checked{background:var(--green);border-color:var(--green)}
+.rs-mp-consent-cb:checked::after{content:"";position:absolute;left:5.5px;top:1.5px;width:5px;height:10px;box-sizing:content-box;border:solid var(--white);border-width:0 2px 2px 0;border-radius:1px;transform:rotate(45deg)}
+.rs-mp-consent-cb:focus-visible{outline:none}
 .rs-mp-consent-text{cursor:pointer}
-.rs-foot .rs-mp-consent-foot{margin:0 0 10px;padding-top:8px;padding-bottom:8px;align-items:center}
-.rs-mp-success{display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px;padding:22px 8px}
-.rs-co-list{margin-top:4px}
-.rs-co-line{font-size:12.5px;line-height:1.5}
-.rs-mp-keys-d{border:2px solid var(--ink);border-radius:var(--r-card);background:var(--paper);padding:0;font-size:12.5px}
-.rs-mp-keys-d>summary{cursor:pointer;padding:8px 12px;font-weight:bold;list-style-position:inside;text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px}
-.rs-mp-keys-t{border-top:2px dashed var(--ash);max-height:200px;overflow:auto;padding:4px 0}
-.rs-mp-key{display:flex;justify-content:space-between;gap:10px;padding:3px 12px;line-height:1.45}
-.rs-mp-key-n{font-size:var(--fs-s);min-width:0;overflow-wrap:anywhere}
-.rs-mp-key-t{flex:none;font-weight:bold;white-space:nowrap}
-.rs-mp-key.flag{background:#fff7ed}.rs-mp-key.flag .rs-mp-key-t{color:#b45309}
-.rs-mp-addr .rs-line{padding:6px 12px}.rs-mp-addr>.rs-line{background:#fff7ed}.rs-mp-risk{font-weight:bold;color:#b45309}
-.rs-mp-consent:has(input:checked){border-color:#16a34a;background:#f0fdf4}
-.rs-mp-consent:has(input:disabled),.rs-mp-consent.rs-mp-consent-off{background:var(--white) var(--hatch);border-style:dashed;border-color:var(--steel);color:var(--graphite);box-shadow:none;transform:none;animation:none}
+.rs-mp-consent:has(input:disabled),.rs-mp-consent.rs-mp-consent-off{background:var(--off);color:var(--grey);box-shadow:none;transform:none;animation:none}
+.rs-mp-consent-cb:disabled{background:var(--off);border-color:var(--ctl)}
 .rs-mp-consent:has(input:disabled) .rs-mp-consent-text,.rs-mp-consent-cb:disabled{cursor:not-allowed}
-.rs-mp-consent-cb:checked,.rs-choice input:checked{animation:rs-popin .45s var(--rs-out)}
-/* toasts: spring in with a tilt; a bar shows how long they stay */
-@keyframes rs-toast-in{from{opacity:0;transform:translateX(48px) rotate(5deg) scale(.88)}to{opacity:1;transform:none}}
-.rs-toast::after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--ink);opacity:.22;transform-origin:left;animation:rs-timer 3.6s linear forwards}
-/* small icons */
-.rs-launcher.rs-hello{animation:rs-hello .9s var(--rs-out)}
-.rs-launcher.rs-hello .rs-star{animation:rs-hello-star .9s var(--rs-out)}
-@media(hover:hover){.rs-launcher:hover .rs-star{transform:rotate(144deg) scale(1.3)}}
-.rs-x svg{transition:transform .35s var(--rs-spring)}
-@media(hover:hover){.rs-x:hover svg{transform:rotate(90deg) scale(1.15)}}
-.rs-links:not([hidden]) .rs-linkic{animation:rs-popin .5s var(--rs-out) backwards}
-.rs-links:not([hidden]) .rs-linkic:nth-child(2){animation-delay:.08s}
-.rs-links:not([hidden]) .rs-linkic:nth-child(3){animation-delay:.16s}
-.rs-undo-ic{transition:transform .6s var(--rs-out)}
-@media(hover:hover){.rs-btn:hover .rs-undo-ic{transform:rotate(-360deg)}
-  .rs-btn:hover .rs-dl-ic{animation:rs-dive .7s var(--rs-out)}}
-/* import tray: the arrow keeps diving in while hovered; a dragged file drops the page in */
-.rs-dz-arrow,.rs-dz-paper{transform-box:view-box;transition:transform .45s var(--rs-spring)}
-@media(hover:hover){.rs-dropzone:hover .rs-dz-arrow{animation:rs-dive .9s var(--rs-out) infinite}
-  .rs-dropzone:hover .rs-dz-paper{transform:translateY(-4px) rotate(-3deg)}}
-.rs-dropzone.over .rs-dz-paper{transform:translateY(16px) rotate(2deg)}
-/* migration: the port scene */
-.rs-port{display:block;margin:4px auto 2px;max-width:330px}
-.rs-port-path{stroke-dasharray:6 6;animation:rs-march .8s linear infinite}
-.rs-port-dst{transform-box:fill-box;transform-origin:center;animation:rs-catch .6s ease-out infinite}
-.rs-port-spark{transform-box:fill-box;transform-origin:center;animation:rs-twinkle 1.4s ease-in-out infinite}
-.rs-port-spark.s2{animation-delay:.7s}
-.rs-working{display:inline-flex;align-items:center;gap:8px}
-.rs-working svg{flex:none;animation:rs-spin .9s linear infinite}
-@media (forced-colors:active){.rs-star path{fill:currentColor;stroke:currentColor}.rs-launcher .rs-badge{border:1px solid currentColor}
-  .rs-line-dot.ok,.rs-line-dot.bullet{forced-color-adjust:none;background:CanvasText;color:Canvas}.rs-line-dot.bullet.alt{background:Canvas;border-color:CanvasText}
-  .rs-panel,.rs-btn,.rs-cta,.rs-input,.rs-callout,.rs-callout.bad,.rs-toast,.rs-pill,.rs-check,.rs-choice,.rs-dropzone,.rs-linkic,.rs-diff-pre,.rs-mp-keys-d{border-color:CanvasText}
-  .rs-btn:disabled,.rs-btn[aria-disabled="true"],.rs-cta:disabled{border-style:dashed;border-color:GrayText;color:GrayText;background-image:none}
-  .rs-tab.active{text-decoration-color:CanvasText}
-  .rs-rip-wrap{display:none}}
-@media (prefers-reduced-motion:reduce){:host *,:host *::before,:host *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}.rs-rip-wrap{display:none}.rs-drawp,.rs-smile circle,.rs-smile path{stroke-dashoffset:0!important}}
-/* == SKILL ALIGNMENT 4.2.3 (pencil-drawn-ui §6.7 toggles, §6.28 disclosures) == */
-.rs-check{position:relative;display:inline-flex;align-items:center;gap:10px;min-height:32px;padding:3px 0;border:0;border-radius:0;background:none;font-size:var(--fs-s);color:var(--ink);cursor:pointer;user-select:none}
-.rs-check input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;z-index:1;accent-color:var(--ink)}
-.rs-trk{position:relative;flex:none;width:34px;height:20px;box-sizing:border-box;background:var(--white);border:2px solid var(--ink);border-radius:10px 7px 9px 6px/7px 9px 6px 10px;box-shadow:var(--sh-ctl);transition:transform var(--rs-dur) var(--rs-ease),box-shadow var(--rs-dur) var(--rs-ease),background-color .15s}
-.rs-trk::after{content:"";position:absolute;top:2.5px;left:2.5px;width:11px;height:11px;border-radius:var(--blob);background:var(--ink);transition:transform .38s var(--rs-spring)}
-.rs-check input:checked+.rs-trk{background:var(--ink);box-shadow:var(--sh-dk)}
-.rs-check input:checked+.rs-trk::after{transform:translateX(14px);background:var(--white)}
-.rs-check:has(input:checked)>span:last-child{font-weight:bold}
-.rs-check input:focus-visible+.rs-trk{outline:2px solid var(--ink);outline-offset:2px}
-@media(hover:hover){.rs-check:hover .rs-trk{transform:translate(-1px,-1px);box-shadow:4px 4px 0 var(--ink)}.rs-check:hover input:checked+.rs-trk{box-shadow:4px 4px 0 var(--steel)}}
-.rs-check:active .rs-trk{transform:translate(2px,2px) scale(.97,.94);box-shadow:0 0 0 var(--ink);transition-duration:.06s}
-.rs-opts{display:flex;flex-wrap:wrap;gap:6px 22px;margin:2px 0 6px}
-.rs-wt{margin:10px 0 4px;font-size:12.5px;color:var(--graphite);line-height:1.5}
-.rs-wt>summary{display:inline-flex;align-items:center;min-height:28px;cursor:pointer;font-weight:bold;color:var(--ink);text-decoration:underline;text-decoration-thickness:2px;text-underline-offset:3px;list-style:none}
-.rs-wt>summary::-webkit-details-marker{display:none}
-.rs-wt>summary::before{content:"?";display:inline-block;flex:none;width:16px;height:16px;box-sizing:border-box;line-height:12px;margin-right:6px;border:1.5px solid var(--ink);border-radius:var(--blob);text-align:center;font-size:var(--fs-xs);text-decoration:none}
-.rs-wt[open]>summary{margin-bottom:3px}
-.rs-wt>p{margin:0;padding:8px 12px;background:var(--white);border:2px solid var(--ink);border-radius:var(--r-card)}
-.rs-wt>summary:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
-@media (forced-colors:active){.rs-trk{forced-color-adjust:none;background:Canvas;border-color:CanvasText}.rs-trk::after{background:CanvasText}.rs-check input:checked+.rs-trk{background:Highlight;border-color:Highlight}.rs-check input:checked+.rs-trk::after{background:HighlightText}.rs-wt>p{border-color:CanvasText}}
-/* == END SKILL ALIGNMENT == */
-/* ===== Wireframe Box v3 layer (pencil-drawn-ui, 2026-12) =====
-   Same markup and behaviour; only the look: even corners, ink-only hard shadows,
-   bold capitals on buttons / tabs / labels / pills, flat ghost buttons, white
-   callouts, the v3 switch. Sentences stay in normal case. */
-.rs-launcher{border-radius:var(--r-ctl);box-shadow:var(--sh-pop)}
-@media(hover:hover){.rs-launcher:hover{box-shadow:5px 6px 0 var(--ink)}}
-.rs-launcher:active{box-shadow:var(--sh-s)}
-.rs-launcher .rs-badge{border-radius:var(--r-s)}
-.rs-foot{border-radius:0 0 calc(var(--r-card) - 2px) calc(var(--r-card) - 2px)}
-.rs-btn,.rs-cta,.rs-tab,.rs-textbtn,.rs-pill{text-transform:uppercase;letter-spacing:.03em}
-/* v3: a button is always one line — when two don't fit side by side, the row wraps */
-.rs-row{flex-wrap:wrap}
-.rs-row>.rs-btn{white-space:nowrap;flex:1 1 auto;min-width:min-content}
-.rs-flabel{text-transform:uppercase;letter-spacing:.04em;font-size:var(--fs-xs);color:var(--graphite)}
-.rs-cta::after{text-transform:none;letter-spacing:normal}
-.rs-btn-ghost{box-shadow:none;border-color:var(--steel)}
-@media(hover:hover){.rs-btn-ghost:not(:disabled):not([aria-disabled="true"]):hover{transform:none;box-shadow:none;border-color:var(--ink)}}
-.rs-btn-ghost:not(:disabled):active{background:var(--mist);transform:none;box-shadow:none}
-.rs-pill,.rs-pill:nth-child(even){border-width:1.5px;border-radius:var(--r-s)}
-.rs-callout{background:var(--white);border-radius:var(--r-ctl);box-shadow:var(--sh-s);padding:12px}
-.rs-callout.bad{border-color:var(--rs)}
-.rs-trk{width:40px;height:22px;border-radius:var(--r-pill);box-shadow:none}
-.rs-trk::after{top:2px;left:2px;width:14px;height:14px;border-radius:50%}
-.rs-check input:checked+.rs-trk{box-shadow:none}
-.rs-check input:checked+.rs-trk::after{transform:translateX(18px)}
-@media(hover:hover){.rs-check:hover .rs-trk,.rs-check:hover input:checked+.rs-trk{transform:none;box-shadow:none}}
-.rs-check:active .rs-trk{transform:none}
-@media(hover:hover){.rs-btn-primary:not(:disabled):not([aria-disabled="true"]):hover,.rs-btn-danger:not(:disabled):hover{box-shadow:4px 4px 0 var(--ink)}}
-/* v3 checkbox (added to the system for Magic Port's What to migrate, Raj 2026-12-08):
-   2 px ink box, small even corners, ink fill + white tick when on, ink bar when part-ticked,
-   hatched dashed steel when off-limits; the label row is the tap target. */
-.rs-box{position:relative;display:flex;align-items:center;gap:10px;min-height:32px;cursor:pointer;font-weight:bold;font-size:var(--fs-s)}
+.rs-co-list{margin-top:4px}
+.rs-co-line{font-size:var(--fs-s);line-height:18px}
+.rs-mp-keys-d{border:1px solid var(--line);border-radius:var(--r-ctl);background:var(--white);padding:0;font-size:var(--fs-s);line-height:18px}
+.rs-mp-keys-d>summary{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:36px;box-sizing:border-box;cursor:pointer;padding:8px 12px;font-weight:600;color:var(--ink);text-decoration:none;list-style:none;border-radius:var(--r-ctl)}
+.rs-mp-keys-d>summary::-webkit-details-marker,.rs-wt>summary::-webkit-details-marker{display:none}
+.rs-mp-keys-d>summary::after,.rs-wt>summary::after{content:"";flex:none;width:7px;height:7px;box-sizing:border-box;border:solid currentColor;border-width:0 1.7px 1.7px 0;border-radius:1px;transform:translateY(-2px) rotate(45deg);transition:transform .16s}
+.rs-mp-keys-d[open]>summary::after,.rs-wt[open]>summary::after{transform:translateY(2px) rotate(225deg)}
+@media(hover:hover){.rs-mp-keys-d>summary:hover{background:var(--quiet)}}
+.rs-mp-keys-t{border-top:1px solid var(--line);max-height:200px;overflow:auto;padding:4px 0}
+.rs-mp-key{display:flex;justify-content:space-between;gap:10px;padding:4px 12px;line-height:18px}
+.rs-mp-key-n{font-size:var(--fs-s);min-width:0;overflow-wrap:anywhere}
+.rs-mp-key-t{flex:none;font-weight:600;white-space:nowrap;color:var(--grey)}
+.rs-mp-key.flag{background:var(--warn-bg)}.rs-mp-key.flag .rs-mp-key-t{color:var(--warn-fg)}
+.rs-mp-addr .rs-line{padding:6px 12px}.rs-mp-addr>.rs-line{background:var(--warn-bg)}.rs-mp-risk{font-weight:600;color:var(--warn-fg)}
+.rs-working{display:flex;align-items:center;gap:8px}
+.rs-working>span{flex:1;min-width:0}
+.rs-working svg{flex:none;animation:rs-spin .8s linear infinite}
+.rs-working .rs-pause-ic{color:var(--grey)}
+/* == switches, disclosures, checkboxes == */
+.rs-check{position:relative;display:inline-flex;align-items:center;gap:8px;min-height:32px;padding:0;border:0;border-radius:0;background:none;font-size:var(--fs-m);color:var(--ink);cursor:pointer;user-select:none;white-space:nowrap}
+.rs-check input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;z-index:1}
+.rs-trk{position:relative;flex:none;width:36px;height:20px;box-sizing:border-box;background:var(--field);border:0;border-radius:10px;transition:background-color .16s}
+.rs-trk::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:8px;background:var(--white);transition:transform .16s}
+.rs-check input:checked+.rs-trk{background:var(--green)}
+.rs-check input:checked+.rs-trk::after{transform:translateX(16px)}
+.rs-check input:focus-visible+.rs-trk{outline:2px solid var(--green);outline-offset:2px}
+.rs-opts{display:flex;flex-wrap:wrap;gap:4px 20px;margin:0 0 4px}
+.rs-wt{margin:8px 0 4px;font-size:var(--fs-s);color:var(--grey);line-height:18px}
+.rs-wt>summary{display:inline-flex;align-items:center;gap:10px;min-height:36px;box-sizing:border-box;margin-left:-8px;padding:0 8px;border-radius:var(--r-ctl);cursor:pointer;font-weight:600;color:var(--green);text-decoration:none;list-style:none}
+@media(hover:hover){.rs-wt>summary:hover{background:var(--quiet)}}
+.rs-wt[open]>summary{margin-bottom:4px}
+.rs-wt>p{margin:0;padding:10px 12px;background:var(--page);border:0;border-radius:var(--r-ctl)}
+.rs-box{position:relative;display:flex;align-items:center;gap:10px;min-height:36px;cursor:pointer;font-weight:normal;font-size:var(--fs-m)}
 .rs-box input{position:absolute;opacity:0;width:0;height:0;margin:0}
-.rs-cb{position:relative;flex:none;width:18px;height:18px;box-sizing:border-box;border:2px solid var(--ink);border-radius:var(--r-s);background:var(--white);transition:background var(--rs-dur) var(--rs-ease)}
-.rs-box input:checked+.rs-cb,.rs-box input:indeterminate+.rs-cb{background:var(--ink)}
-.rs-box input:checked+.rs-cb::after{content:"";position:absolute;left:4px;top:0;width:5px;height:9px;border:solid var(--white);border-width:0 2px 2px 0;transform:rotate(45deg)}
-.rs-box input:indeterminate+.rs-cb::after{content:"";position:absolute;left:2px;right:2px;top:6px;height:2px;background:var(--white)}
-.rs-box input:focus-visible+.rs-cb{outline:2px solid var(--ink);outline-offset:2px}
-.rs-box input:disabled+.rs-cb{background:var(--white) var(--hatch);border-style:dashed;border-color:var(--steel)}
-.rs-box:has(input:disabled){cursor:not-allowed;color:var(--graphite);font-weight:normal}
-.rs-wtm-head{display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom:2px solid var(--ink);padding-bottom:4px;margin-bottom:2px}
-.rs-wtm-head .rs-flabel{margin:0}
-.rs-wtm-all{min-height:24px;font-size:var(--fs-xs,11px)}
+.rs-cb{position:relative;flex:none;width:20px;height:20px;box-sizing:border-box;border:1.5px solid var(--field);border-radius:var(--r-s);background:var(--white);transition:background-color .15s,border-color .15s}
+.rs-box input:checked+.rs-cb,.rs-box input:indeterminate+.rs-cb{background:var(--green);border-color:var(--green)}
+.rs-box input:checked+.rs-cb::after{content:"";position:absolute;left:5.5px;top:1.5px;width:5px;height:10px;box-sizing:content-box;border:solid var(--white);border-width:0 2px 2px 0;border-radius:1px;transform:rotate(45deg)}
+.rs-box input:indeterminate+.rs-cb::after{content:"";position:absolute;left:4px;right:4px;top:7.5px;height:2px;border-radius:1px;background:var(--white)}
+.rs-box input:focus-visible+.rs-cb{outline:2px solid var(--green);outline-offset:2px}
+.rs-box input:disabled+.rs-cb{background:var(--off);border-color:var(--ctl)}
+.rs-box:has(input:disabled){cursor:not-allowed;color:var(--grey)}
+.rs-wtm-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.rs-wtm-head .rs-flabel{margin:0;font-size:var(--fs-l)}
 .rs-wtm-list{flex-direction:column;align-items:stretch;gap:0}
-.rs-wtm-list>.rs-box{min-height:26px}
 .rs-wtm-why{font-size:var(--fs-xs);margin-top:4px}
-.rs-wtm-why .rs-line-label{font-size:var(--fs-xs);font-weight:normal;line-height:1.35}
-.rs-wtm-ph{display:flex;flex-wrap:wrap;gap:4px 16px;padding-left:28px}
-.rs-wtm-ph .rs-box{min-height:24px;font-weight:normal}
-.rs-box-sub{margin-left:auto;padding-left:8px;text-align:right;font-weight:normal;color:var(--steel)}
-@media (forced-colors:active){.rs-cb{forced-color-adjust:none;border-color:CanvasText;background:Canvas}.rs-box input:checked+.rs-cb,.rs-box input:indeterminate+.rs-cb{background:Highlight;border-color:Highlight}}
+.rs-box-sub{font-weight:normal;font-size:var(--fs-s);color:var(--grey)}
+/* ---- high contrast + reduced motion ---- */
+@media (forced-colors:active){
+  .rs-launcher,.rs-panel,.rs-toast,.rs-btn,.rs-cta,.rs-input,.rs-callout,.rs-choice,.rs-dropzone,.rs-diff-pre,.rs-mp-keys-d,.rs-wt>p,.rs-tip{border:1px solid CanvasText}
+  .rs-tab.active,.rs-tab.rs-busy{forced-color-adjust:none;background:Highlight;color:HighlightText}
+  .rs-tab-dot{forced-color-adjust:none;background:Highlight;border-color:Canvas}
+  .rs-launcher.rs-fileover{border-color:Highlight}
+  .rs-btn:disabled,.rs-btn[aria-disabled="true"],.rs-cta:disabled,.rs-cta[aria-disabled="true"],.rs-dropzone:disabled{border-color:GrayText;color:GrayText}
+  .rs-line-dot.ok,.rs-line-dot.bad,.rs-line-dot.warn{forced-color-adjust:none;background:Canvas;color:CanvasText}
+  .rs-trk{forced-color-adjust:none;background:Canvas;border:1px solid CanvasText}.rs-trk::after{background:CanvasText;top:1px;left:1px}
+  .rs-check input:checked+.rs-trk{background:Highlight;border-color:Highlight}.rs-check input:checked+.rs-trk::after{background:HighlightText}
+  .rs-cb,.rs-mp-consent-cb{forced-color-adjust:none;border-color:CanvasText;background:Canvas}
+  .rs-box input:checked+.rs-cb,.rs-box input:indeterminate+.rs-cb,.rs-mp-consent-cb:checked{background:Highlight;border-color:Highlight}
+  .rs-box input:checked+.rs-cb::after,.rs-mp-consent-cb:checked::after{border-color:HighlightText}
+  .rs-tab:focus-visible,.rs-x:focus-visible,.rs-btn:focus-visible,.rs-textbtn:focus-visible,.rs-iconbtn:focus-visible,.rs-dropzone:focus-visible,.rs-linkic:focus-visible,.rs-input:focus-visible{outline-color:Highlight}}
+@media (prefers-reduced-motion:reduce){:host *,:host *::before,:host *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}.rs-drawp{stroke-dashoffset:0!important}}
 
 `;
 
-  var UI = { host: null, root: null, launcher: null, card: null, badge: null, links: null };
-  // ---- UI 2.0 icons (inline SVG strings; greyscale, hand-drawn feel) ----
+  var UI = { host: null, root: null, launcher: null, card: null };
+  // ---- icons (inline SVG strings): the redesign's stroke set, 24-box, 1.7 stroke,
+  // round caps and joins, drawn in the text colour of whatever holds them ----
+  function icSvg(inner, size, sw, attrs) {
+    return '<svg' + (attrs ? ' ' + attrs : '') + ' width="' + (size || 24) + '" height="' + (size || 24) + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + (sw || 1.7) +
+      '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + '</svg>';
+  }
+  function icPath(d, size, sw, attrs) { return icSvg('<path d="' + d + '"/>', size, sw, attrs); }
+  // Paths by name: the tools, the five sections (+ Main Prompt), and the small marks.
+  var IC_D = {
+    exp: "M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14",
+    imp: "M12 15V4M7.5 8.5L12 4l4.5 4.5M5 19.5h14",
+    find: "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.3 15.3L20 20",
+    secFirst: "M5 6.5h14v9H10l-4 3.5v-3.5H5z",
+    secObjective: "M12 5a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
+    secGuidelines: "M5 7l1.5 1.5L9 6M12 7h7M5 13l1.5 1.5L9 12M12 13h7M5.5 18h2M12 18h7",
+    secScript: "M5 6h9M5 10h14M5 14h9M5 18h14",
+    secFaq: "M12 4.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15zM9.8 9.6a2.3 2.3 0 1 1 3.3 2.1c-.7.4-1.1.9-1.1 1.7M12 16.4h.01",
+    doc: "M7 4h7l4 4v12H7zM14 4v4h4M9.5 12.5h5M9.5 16h5",
+    check: "M5 12.5l4.5 4.5L19 7.5",
+    cross: "M7 7l10 10M17 7L7 17",
+    same: "M7 10h10M7 14h10",
+    turn: "M19.5 12a7.5 7.5 0 1 1-2.2-5.3L19.5 9M19.5 4.5V9H15",
+    swap: "M5 8h12l-3-3M19 16H7l3 3",
+    chevUp: "M6 15l6-6 6 6",
+    chevDown: "M6 9l6 6 6-6",
+    warn: "M12 5l8 14H4zM12 10v4M12 16.5h.01",
+    info: "M12 4.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15zM12 11v5M12 8h.01",
+    bang: "M12 4.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15zM12 8v5M12 16h.01",
+    shield: "M12 4l7 2.5v5c0 4.2-3 7-7 8.5-4-1.5-7-4.3-7-8.5v-5zM9 12l2.2 2.2L15 10.5",
+    pause: "M9 6v12M15 6v12",
+    table: "M5 6h14v12H5zM5 10h14M10 6v12",
+    save: "M6 5h10l3 3v11H6zM9 5v4h6M9 19v-5h6v5"
+  };
+  var IC_SPARK = '<path class="rs-m-twk rs-spark" d="M12 4l1.8 4.7 4.7 1.8-4.7 1.8L12 17l-1.8-4.7-4.7-1.8 4.7-1.8z"/><path class="rs-m-twk" d="M18.5 16l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/>';
   var IC = {
-    star: '<svg class="rs-star" viewBox="0 0 18 18" aria-hidden="true"><path d="M9 1l2 6 6 2-6 2-2 6-2-6-6-2 6-2z" fill="#ececec" stroke="#ffffff" stroke-width="1.2" stroke-linejoin="round"/></svg>',
-    lock: '<svg width="12" height="14" viewBox="0 0 14 16" aria-hidden="true"><path d="M2 7h10l-.5 7.5h-9z" fill="#ececec" stroke="#1a1a1a" stroke-width="1.5" stroke-linejoin="round"/><path d="M4 7V5a3 3 0 0 1 6 0v2" fill="none" stroke="#1a1a1a" stroke-width="1.5"/></svg>',
-    x: '<svg width="16" height="16" viewBox="0 0 18 18" aria-hidden="true"><path d="M3 3c4 4 8 9 12 12M15 3C11 7 7 11 3 15" stroke="#1a1a1a" stroke-width="2.2" fill="none" stroke-linecap="round"/></svg>',
-    tick: '<svg width="24" height="24" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 2c7 0 11 5 11 11s-5 11-11 11S2 19 2 13 7 2 14 2" fill="#1a1a1a"/><path class="rs-drawp" pathLength="1" d="M7.5 13l4 4 7-8.5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    bang: '<svg width="24" height="24" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 2c7 0 11 5 11 11s-5 11-11 11S2 19 2 13 7 2 14 2" fill="#fff" stroke="#1a1a1a" stroke-width="1.8"/><path d="M13 7.5v7M13 18v.5" stroke="#1a1a1a" stroke-width="2.4" stroke-linecap="round"/></svg>',
-    warn: '<svg width="18" height="18" viewBox="0 0 22 22" aria-hidden="true"><path d="M11 2l9 17H2z" fill="#fff" stroke="#1a1a1a" stroke-width="1.6" stroke-linejoin="round"/><path d="M11 8v5M11 16v.5" stroke="#1a1a1a" stroke-width="2" stroke-linecap="round"/></svg>',
-    info: '<svg width="18" height="18" viewBox="0 0 22 22" aria-hidden="true"><path d="M11 2c5 0 9 4 9 9s-4 9-9 9-9-4-9-9 4-9 10-9" fill="#fff" stroke="#1a1a1a" stroke-width="1.6"/><path d="M11 10v6M11 6.5v.5" stroke="#1a1a1a" stroke-width="2" stroke-linecap="round"/></svg>',
-    shield: '<svg width="18" height="18" viewBox="0 0 22 22" aria-hidden="true"><path d="M11 2l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V5z" fill="#ececec" stroke="#1a1a1a" stroke-width="1.6" stroke-linejoin="round"/></svg>',
-    err: '<svg width="24" height="24" viewBox="0 0 26 26" aria-hidden="true"><path d="M13 2c7 0 11 5 11 11s-5 11-11 11S2 19 2 13 7 2 14 2" fill="#1a1a1a"/><path d="M9 9l8 8M17 9l-8 8" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/></svg>',
-    note: '<svg width="30" height="30" viewBox="0 0 34 34" aria-hidden="true"><path d="M6 8c1-3 20-4 22-1s1 18-2 20-18 2-20-1-1-15 0-18z" fill="#ececec" stroke="#1a1a1a" stroke-width="1.8"/><path d="M11 14h12M11 19h9" stroke="#1a1a1a" stroke-width="1.8" stroke-linecap="round"/></svg>',
-    five: '<svg width="58" height="46" viewBox="0 0 58 46" aria-hidden="true"><g fill="#fff" stroke="#1a1a1a" stroke-width="1.8"><g class="rs-pg rs-pg1"><rect x="4" y="2" width="26" height="32" rx="2" transform="rotate(-6 17 18)"/></g><g class="rs-pg rs-pg2"><rect x="10" y="4" width="26" height="32" rx="2" transform="rotate(-3 23 20)"/></g><g class="rs-pg rs-pg3"><rect x="16" y="6" width="26" height="32" rx="2"/></g><g class="rs-pg rs-pg4"><rect x="22" y="8" width="26" height="32" rx="2" transform="rotate(3 35 24)"/></g><g class="rs-pg rs-pg5"><rect x="28" y="10" width="26" height="32" rx="2" transform="rotate(5 41 26)"/><path d="M33 18h14M33 23h12M33 28h9" stroke-width="1.6" stroke-linecap="round" transform="rotate(5 41 26)"/></g></g></svg>',
-    magic: '<svg width="58" height="46" viewBox="0 0 58 46" aria-hidden="true"><g class="rs-cube" fill="#fff" stroke="#1a1a1a" stroke-width="1.8" stroke-linejoin="round"><path d="M8 18l14-7 14 7v16l-14 7-14-7z"/><path d="M8 18l14 7 14-7M22 25v16"/></g><g class="rs-orbit"><path d="M38 14c6-6 12-4 14 2" fill="none" stroke="#1a1a1a" stroke-width="1.8" stroke-linecap="round"/><path d="M49 11l3 5-6 1" fill="none" stroke="#1a1a1a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></g><path class="rs-spark" d="M44 30l1.5 4 4 1.5-4 1.5-1.5 4-1.5-4-4-1.5 4-1.5z" fill="#1a1a1a"/></svg>',
-    two: '<svg width="58" height="46" viewBox="0 0 58 46" aria-hidden="true"><g fill="#fff" stroke="#1a1a1a" stroke-width="1.8"><g class="rs-pt rs-pt1"><rect x="12" y="4" width="26" height="32" rx="2" transform="rotate(-5 25 20)"/></g><g class="rs-pt rs-pt2"><rect x="22" y="8" width="26" height="32" rx="2" transform="rotate(4 35 24)"/><path fill="none" d="M27 16h15M27 21h13M27 26h15M27 31h8" stroke="#1a1a1a" stroke-width="1.6" stroke-linecap="round" transform="rotate(4 35 24)"/></g></g></svg>',
-    tray: '<svg width="96" height="72" viewBox="0 0 96 72" aria-hidden="true"><g class="rs-dz-paper"><path d="M30 6c1-2 30-3 32 0s2 34 0 36-30 2-32 0-1-34 0-36z" fill="#fff" stroke="#1a1a1a" stroke-width="2"/><path d="M37 16h18M37 22h14M37 28h17" stroke="#1a1a1a" stroke-width="1.8" stroke-linecap="round"/></g><path d="M8 40l8 26h64l8-26" fill="#ececec" stroke="#1a1a1a" stroke-width="2" stroke-linejoin="round"/><path d="M8 40h22c1 6 4 9 18 9s17-3 18-9h22" fill="none" stroke="#1a1a1a" stroke-width="2" stroke-linejoin="round"/><g class="rs-dz-arrow"><path d="M78 6v20M71 13l7-7 7 7" fill="none" stroke="#1a1a1a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></g></svg>',
-    done: '<svg width="42" height="42" viewBox="0 0 44 44" aria-hidden="true"><path d="M22 6c9 0 16 7 16 16s-7 16-16 16S6 31 6 22 13 6 23 6" fill="#1a1a1a"/><path class="rs-drawp" pathLength="1" d="M14 22l6 6 11-12" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M22 1v3M40 8l-2 2M43 22h-3M4 8l2 2M1 22h3" stroke="#1a1a1a" stroke-width="2" stroke-linecap="round"/></svg>',
-    undo: '<svg class="rs-undo-ic" width="16" height="15" viewBox="0 0 18 16" aria-hidden="true"><path d="M6 2L2 6l4 4M2 6h9a5 5 0 0 1 0 10H8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    dl: '<svg class="rs-dl-ic" width="14" height="16" viewBox="0 0 16 18" aria-hidden="true"><path d="M8 2v10M4 8l4 4 4-4M2 16h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    up: '<svg width="13" height="9" viewBox="0 0 14 10" aria-hidden="true"><path d="M2 8l5-6 5 6" fill="none" stroke="#1a1a1a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    down: '<svg width="13" height="9" viewBox="0 0 14 10" aria-hidden="true"><path d="M2 2l5 6 5-6" fill="none" stroke="#1a1a1a" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    spin: '<svg width="16" height="16" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5a7.5 7.5 0 1 1-7.3 5.8" fill="none" stroke="#1a1a1a" stroke-width="2.4" stroke-linecap="round"/></svg>',
-    pause: '<svg class="rs-pause-ic" width="16" height="16" viewBox="0 0 20 20" aria-hidden="true" style="animation:none"><path d="M7 4.5v11M13 4.5v11" fill="none" stroke="#1a1a1a" stroke-width="2.6" stroke-linecap="round"/></svg>',
-    hx: '<svg width="11" height="11" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12" stroke="#1a1a1a" stroke-width="2.2" stroke-linecap="round"/></svg>',
-    hok: '<svg width="12" height="12" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 7.5l3.5 3.5L12 3" fill="none" stroke="#1a1a1a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-    // Author links — official LinkedIn / GitHub / Figma marks (Simple Icons, CC0), in greyscale.
-    li: '<svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path fill="#1a1a1a" d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433c-1.144 0-2.063-.926-2.063-2.065 0-1.138.92-2.063 2.063-2.063 1.14 0 2.064.925 2.064 2.063 0 1.139-.925 2.065-2.064 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg>',
-    gh: '<svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path fill="#1a1a1a" d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>',
-    fg: '<svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path fill="#1a1a1a" d="M15.852 8.981h-4.588V0h4.588c2.476 0 4.49 2.014 4.49 4.49s-2.014 4.491-4.49 4.491zM12.735 7.51h3.117c1.665 0 3.019-1.355 3.019-3.019s-1.355-3.019-3.019-3.019h-3.117V7.51zm0 1.471H8.148c-2.476 0-4.49-2.014-4.49-4.49S5.672 0 8.148 0h4.588v8.981zm-4.587-7.51c-1.665 0-3.019 1.355-3.019 3.019s1.354 3.02 3.019 3.02h3.117V1.471H8.148zm4.587 15.019H8.148c-2.476 0-4.49-2.014-4.49-4.49s2.014-4.49 4.49-4.49h4.588v8.98zM8.148 8.981c-1.665 0-3.019 1.355-3.019 3.019s1.355 3.019 3.019 3.019h3.117V8.981H8.148zM8.172 24c-2.489 0-4.515-2.014-4.515-4.49s2.014-4.49 4.49-4.49h4.588v4.441c0 2.503-2.047 4.539-4.563 4.539zm-.024-7.51a3.023 3.023 0 0 0-3.019 3.019c0 1.665 1.365 3.019 3.044 3.019 1.705 0 3.093-1.376 3.093-3.068v-2.97H8.148zm7.704 0h-.098c-2.476 0-4.49-2.014-4.49-4.49s2.014-4.49 4.49-4.49h.098c2.476 0 4.49 2.014 4.49 4.49s-2.014 4.49-4.49 4.49zm-.097-7.509c-1.665 0-3.019 1.355-3.019 3.019s1.355 3.019 3.019 3.019h.098c1.665 0 3.019-1.355 3.019-3.019s-1.355-3.019-3.019-3.019h-.098z"/></svg>'
+    // tools (dock buttons, card title)
+    exp: icPath(IC_D.exp), imp: icPath(IC_D.imp), find: icPath(IC_D.find), mp: icSvg(IC_SPARK),
+    // the dock's "working" ring
+    ring: '<svg class="rs-tab-ring" width="40" height="40" viewBox="0 0 40 40" fill="none" stroke="#0B6B57" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><circle cx="20" cy="20" r="18" stroke-dasharray="62 114"/></svg>',
+    // sections, by position (5-bucket) and Main Prompt (2-bucket)
+    secs: [icPath(IC_D.secFirst, 22), icPath(IC_D.secObjective, 22), icPath(IC_D.secGuidelines, 22), icPath(IC_D.secScript, 22), icPath(IC_D.secFaq, 22)],
+    doc: icPath(IC_D.doc, 22),
+    check: icPath(IC_D.check, 20, 2), cross: icPath(IC_D.cross, 20), same: icPath(IC_D.same, 20, 2), turn: icPath(IC_D.turn, 20),
+    x: icPath(IC_D.cross, 16),
+    // (tick / bang / err keep width="24" height="24" first: callers swap that text for another size or a class)
+    tick: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path class="rs-drawp" pathLength="1" d="' + IC_D.check + '"/></svg>',
+    bang: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + IC_D.bang + '"/></svg>',
+    warn: icPath(IC_D.warn, 20),
+    info: icPath(IC_D.info, 20),
+    shield: icPath(IC_D.shield, 20),
+    err: '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#FBEEEC"/><path transform="translate(5 5) scale(.5833)" d="' + IC_D.cross + '" fill="none" stroke="#9A362A" stroke-width="2.2" stroke-linecap="round"/></svg>',
+    five: icSvg('<g class="rs-m-five"><path d="M4 4h4.5v4.5H4z"/><path d="M15.5 4H20v4.5h-4.5z"/><path d="M9.75 9.75h4.5v4.5h-4.5z"/><path d="M4 15.5h4.5V20H4z"/><path d="M15.5 15.5H20V20h-4.5z"/></g>'),
+    magic: icSvg(IC_SPARK, 28),
+    two: icSvg('<path class="rs-m-lift" d="M12 7l8 3-8 3-8-3z"/><path d="M4 14l8 3 8-3"/>'),
+    tray: icSvg('<path class="rs-dz-arrow" d="' + IC_D.imp + '"/>', 48, 1.2),
+    done: '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="12" fill="#E1EFEA"/><path transform="translate(5 5) scale(.5833)" class="rs-drawp" pathLength="1" d="' + IC_D.check + '" fill="none" stroke="#0B6B57" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    up: icPath(IC_D.chevUp, 20),
+    down: icPath(IC_D.chevDown, 20),
+    spin: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#0B6B57" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="7" stroke-dasharray="30 14"/></svg>',
+    pause: icPath(IC_D.pause, 20, 2, 'class="rs-pause-ic" style="animation:none"'),
+    // Author links: official LinkedIn / GitHub / Figma marks (Simple Icons, CC0), in the text colour.
+    li: '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433c-1.144 0-2.063-.926-2.063-2.065 0-1.138.92-2.063 2.063-2.063 1.14 0 2.064.925 2.064 2.063 0 1.139-.925 2.065-2.064 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg>',
+    gh: '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>',
+    fg: '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M15.852 8.981h-4.588V0h4.588c2.476 0 4.49 2.014 4.49 4.49s-2.014 4.491-4.49 4.491zM12.735 7.51h3.117c1.665 0 3.019-1.355 3.019-3.019s-1.355-3.019-3.019-3.019h-3.117V7.51zm0 1.471H8.148c-2.476 0-4.49-2.014-4.49-4.49S5.672 0 8.148 0h4.588v8.981zm-4.587-7.51c-1.665 0-3.019 1.355-3.019 3.019s1.354 3.02 3.019 3.02h3.117V1.471H8.148zm4.587 15.019H8.148c-2.476 0-4.49-2.014-4.49-4.49s2.014-4.49 4.49-4.49h4.588v8.98zM8.148 8.981c-1.665 0-3.019 1.355-3.019 3.019s1.355 3.019 3.019 3.019h3.117V8.981H8.148zM8.172 24c-2.489 0-4.515-2.014-4.515-4.49s2.014-4.49 4.49-4.49h4.588v4.441c0 2.503-2.047 4.539-4.563 4.539zm-.024-7.51a3.023 3.023 0 0 0-3.019 3.019c0 1.665 1.365 3.019 3.044 3.019 1.705 0 3.093-1.376 3.093-3.068v-2.97H8.148zm7.704 0h-.098c-2.476 0-4.49-2.014-4.49-4.49s2.014-4.49 4.49-4.49h.098c2.476 0 4.49 2.014 4.49 4.49s-2.014 4.49-4.49 4.49zm-.097-7.509c-1.665 0-3.019 1.355-3.019 3.019s1.355 3.019 3.019 3.019h.098c1.665 0 3.019-1.355 3.019-3.019s-1.355-3.019-3.019-3.019h-.098z"/></svg>'
   };
   var AUTHOR_LINKS = [
     { href: "https://www.linkedin.com/in/rbsavla/", name: "LinkedIn", ic: "li" },
     { href: "https://github.com/rbsavla24", name: "GitHub", ic: "gh" },
     { href: "https://www.figma.com/proto/rbg9lBuYizIhEdBllsHOvu/Demo-FoS-app", name: "Figma", ic: "fg" }
   ];
-  // Author links show after an action that changes or saves something finishes,
-  // and hide the moment the next such action starts. Reset only on page reload.
-  var _linksOn = false;
-  function setLinks(on) {
-    _linksOn = !!on;
-    if (UI.links) UI.links.hidden = !_linksOn;
-  }
-  function svgEl(markup) { var t = document.createElement("span"); t.innerHTML = markup; return t.firstChild; }
+  // The author links are always in the card's header now: nothing to show or hide.
 
-  // ---- FX: bursts, confetti, flying files, wake-ups. Purely decorative: every
-  // call is guarded, does nothing under reduced-motion, and can never throw
-  // into the feature code that calls it.
-  var FX = (function () {
-    var lastCta = null;
-    function on() { try { return !!(UI.root && !reduceMotion() && document.body.animate); } catch (e) { return false; } }
-    function layer() {
-      var r = UI.root; if (!r) return null;
-      var l = r.querySelector(".rs-fx");
-      if (!l) { l = document.createElement("div"); l.className = "rs-fx"; l.setAttribute("aria-hidden", "true"); }
-      if (r.lastChild !== l) r.appendChild(l);   // keep it above the panel and toasts
-      return l;
-    }
-    function play(node, kf, opt, after) {
-      var a = null, done = false;
-      var fin = function () { if (done) return; done = true; try { after && after(); } catch (e) {} };
-      try { a = node.animate(kf, opt); } catch (e) {}
-      if (!a) { fin(); return a; }
-      a.onfinish = fin; a.oncancel = fin;
-      // Safety net: a background/throttled tab may never fire onfinish — never leave a decorative node behind.
-      if (after && opt && isFinite(opt.iterations === undefined ? 1 : opt.iterations)) setTimeout(fin, (+opt.duration || 0) * (opt.iterations || 1) + (+opt.delay || 0) + 400);
-      return a;
-    }
-    function burst(x, y, color, n) {
-      if (!on()) return; var L = layer(); if (!L) return;
-      n = n || 9;
-      for (var i = 0; i < n; i++) {
-        var d = document.createElement("i"); d.className = "rs-fx-ray";
-        d.style.left = x + "px"; d.style.top = y + "px"; if (color) d.style.background = color;
-        L.appendChild(d);
-        var ang = (360 / n) * i + (Math.random() * 18 - 9), r0 = 8, r1 = 20 + Math.random() * 12;
-        (function (dd) {
-          play(dd, [
-            { transform: "translate(-50%,-50%) rotate(" + ang + "deg) translateY(-" + r0 + "px) scaleY(.3)", opacity: 1 },
-            { transform: "translate(-50%,-50%) rotate(" + ang + "deg) translateY(-" + r1 + "px) scaleY(1)", opacity: 0 }
-          ], { duration: 430 + Math.random() * 140, easing: "cubic-bezier(.16,1,.3,1)" }, function () { dd.remove(); });
-        })(d);
+  // ---- takeover: a ripple from the dock while a job holds the page -------------
+  // Drawn by ppLock / ppUnlock. A tint grows out of the working dock button, rings
+  // spread from it and a small pill says what is going on. It stays at least
+  // MIN_MS, then drains back into the button. Purely visual: it never takes a
+  // click or focus, and the job neither waits for it nor knows about it.
+  RS_EXTRA.push(`
+/* ---- takeover ---- */
+.rs-tk{position:fixed;inset:0;overflow:hidden;contain:strict;pointer-events:none;z-index:2147483645;font-family:var(--rs-font);font-style:normal;letter-spacing:normal;text-transform:none;text-align:left;direction:ltr;
+  --tk-x:calc(100% - 38px);--tk-y:50%;--tk-d:2400px;--tk-pr:76px;--tk-pt:50%;--tk-pb:24px}
+:host([data-pp-lift]) .rs-tk{--tk-pb:98px}
+.rs-tk-tint,.rs-tk-ring{position:absolute;left:var(--tk-x);top:var(--tk-y);display:block;box-sizing:border-box;border-radius:50%;transform:translate(-50%,-50%)}
+.rs-tk-tint{width:var(--tk-d);height:var(--tk-d);background:rgba(11,107,87,.06);animation:rs-tk-tint .8s cubic-bezier(.22,.7,.3,1) both}
+.rs-tk-out .rs-tk-tint{animation:rs-tk-drain .45s cubic-bezier(.5,0,.8,.4) both}
+.rs-tk-ring{width:0;height:0;border:1px solid var(--green);opacity:0}
+.rs-tk-r1{animation:rs-tk-ring .8s cubic-bezier(.22,.7,.3,1) both}
+.rs-tk-r2{animation:rs-tk-ring .9s cubic-bezier(.22,.7,.3,1) .16s both}
+.rs-tk-r3{animation:rs-tk-ring 1s cubic-bezier(.22,.7,.3,1) .32s both}
+.rs-tk-r4{animation:rs-tk-slow 3.2s cubic-bezier(.3,.5,.5,1) .9s 1 both}
+.rs-tk-r5{animation:rs-tk-slow 3.2s cubic-bezier(.3,.5,.5,1) 2.5s 1 both}
+.rs-tk-r6{animation:rs-tk-slow 3.5s cubic-bezier(.3,.5,.5,1) 6s infinite both}
+/* the pill: beside the working button, or (rs-tk-low) at the bottom, centred */
+.rs-tk-pillbox{position:absolute;left:12px;right:var(--tk-pr);top:var(--tk-pt);display:flex;justify-content:flex-end;--tk-dx:12px;--tk-dy:0px}
+.rs-tk-low .rs-tk-pillbox{top:auto;bottom:var(--tk-pb);justify-content:center;--tk-dx:0px;--tk-dy:10px}
+.rs-tk-pill{box-sizing:border-box;min-width:0;min-height:34px;padding:7px 14px 7px 12px;display:flex;align-items:center;gap:8px;background:var(--white);border:1px solid var(--line);border-radius:17px;box-shadow:0 6px 20px rgba(23,33,30,.10);
+  color:var(--ink);font-size:var(--fs-m);line-height:18px;font-weight:600;animation:rs-tk-pill .35s ease-out .25s both}
+.rs-tk-low .rs-tk-pill{min-height:36px;padding:8px 16px 8px 14px;border-radius:18px}
+.rs-tk-out .rs-tk-pill{animation:rs-tk-pillout .3s ease-in both}
+.rs-tk-nopill .rs-tk-pillbox{left:0;right:auto;top:0;bottom:auto;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.rs-tk-dot{flex:none;width:6px;height:6px;border-radius:3px;background:var(--green);animation:rs-tk-dot 1.6s ease-in-out infinite}
+.rs-tk-text{min-width:0;overflow-wrap:anywhere}
+@keyframes rs-tk-tint{from{transform:translate(-50%,-50%) scale(0)}}
+@keyframes rs-tk-drain{to{transform:translate(-50%,-50%) scale(0)}}
+@keyframes rs-tk-ring{from{width:0;height:0;opacity:.75}to{width:var(--tk-d);height:var(--tk-d);opacity:0}}
+@keyframes rs-tk-slow{0%{width:40px;height:40px;opacity:0}8%{opacity:.42}100%{width:calc(var(--tk-d)*.71);height:calc(var(--tk-d)*.71);opacity:0}}
+@keyframes rs-tk-pill{from{opacity:0;transform:translate(var(--tk-dx),var(--tk-dy))}}
+@keyframes rs-tk-pillout{to{opacity:0;transform:translate(var(--tk-dx),var(--tk-dy))}}
+@keyframes rs-tk-dot{50%{opacity:.3}}
+@media (forced-colors:active){.rs-tk-tint,.rs-tk-ring{display:none}.rs-tk-pill{border-color:CanvasText}.rs-tk-dot{background:CanvasText;forced-color-adjust:none}}
+@media print{.rs-tk{display:none}}
+`);
+  var ppTakeover = (function () {
+    var MIN_MS = 1000, OUT_MS = 450, TICK_MS = 250;
+    var TOOL = { "import": "import", "migrate": "import", "replace": "find" };   // lock kind → dock button; anything else: Export
+    var cur = null;          // { tool, nat, layer, box, label, at, out, key }
+    var tok = 0;             // a new job voids the pending exit
+    var tick = null, wired = false;
+
+    function rings(c, on) {
+      [].slice.call(c.layer.querySelectorAll(".rs-tk-ring")).forEach(function (r) { r.remove(); });
+      if (!on || reduceMotion()) return;
+      for (var i = 1; i <= 6; i++) {
+        var r = el("i", "rs-tk-ring rs-tk-r" + i); r.setAttribute("aria-hidden", "true");
+        c.layer.insertBefore(r, c.box);
       }
     }
-    var STAR = '<svg viewBox="0 0 10 10" width="11" height="11"><path d="M5 0l1.2 3.8L10 5 6.2 6.2 5 10 3.8 6.2 0 5l3.8-1.2z" fill="currentColor"/></svg>';
-    var SQUIG = '<svg viewBox="0 0 16 6" width="16" height="6"><path d="M1 4c2-3 4 2 7 0s4-3 7 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
-    function confetti(x, y, n, power) {
-      if (!on()) return; var L = layer(); if (!L) return;
-      n = n || 30; power = power || 1;
-      var shapes = ["rect", "dot", "star", "squig"], cols = ["#1a1a1a", "#4d4d4d", "#8a8a8a", "#cfcfcf", "#22c55e", "#1a1a1a"];
-      for (var i = 0; i < n; i++) {
-        var sh = shapes[i % 4], c = cols[Math.floor(Math.random() * cols.length)];
-        var p = document.createElement("i"); p.className = "rs-fx-bit rs-fx-" + sh;
-        if (sh === "star" || sh === "squig") { p.style.color = c; p.innerHTML = sh === "star" ? STAR : SQUIG; } else p.style.background = c;
-        p.style.left = x + "px"; p.style.top = y + "px"; L.appendChild(p);
-        var ang = (-90 + (Math.random() * 150 - 75)) * Math.PI / 180, v = (150 + Math.random() * 190) * power;
-        var vx = Math.cos(ang) * v, vy = Math.sin(ang) * v, g = 620, T = 1.05 + Math.random() * .6, rot = Math.random() * 900 - 450, kf = [];
-        for (var k = 0; k <= 8; k++) {
-          var t = T * k / 8, px = vx * t * (1 - .25 * k / 8), py = vy * t + .5 * g * t * t;
-          kf.push({ transform: "translate(" + px.toFixed(1) + "px," + py.toFixed(1) + "px) rotate(" + (rot * k / 8).toFixed(0) + "deg) scale(" + (k === 0 ? .4 : 1) + ")", opacity: k < 6 ? 1 : (k === 6 ? .85 : (k === 7 ? .5 : 0)) });
-        }
-        (function (pp) { play(pp, kf, { duration: T * 1000, easing: "linear" }, function () { pp.remove(); }); })(p);
-      }
-    }
-    function noteCta(elm) {
-      try { var r = elm.getBoundingClientRect(); lastCta = { x: r.left + r.width / 2, y: r.top + r.height / 2, t: Date.now() }; } catch (e) {}
-    }
-    function gulp() {
-      if (!UI.launcher) return;
-      play(UI.launcher, [{ transform: "scale(1)" }, { transform: "scale(1.22,.82)" }, { transform: "scale(.92,1.1)" }, { transform: "scale(1.04,.97)" }, { transform: "scale(1)" }], { duration: 520, easing: "ease-out" });
-    }
-    function fly() {
-      if (!on() || !UI.launcher) return;
-      var a = lastCta; lastCta = null;
-      if (!a || Date.now() - a.t > 15000) return;
-      var L = layer(); if (!L) return;
-      var b = UI.launcher.getBoundingClientRect();
-      var d = document.createElement("i"); d.className = "rs-fx-file"; d.innerHTML = IC.note;
-      d.style.left = (a.x - 15) + "px"; d.style.top = (a.y - 15) + "px"; L.appendChild(d);
-      var dx = b.left + b.width / 2 - a.x, dy = b.top + b.height / 2 - a.y;
-      play(d, [
-        { transform: "translate(0,0) scale(.6) rotate(0deg)", opacity: 0 },
-        { transform: "translate(0,-14px) scale(1.15) rotate(-8deg)", opacity: 1, offset: .15 },
-        { transform: "translate(" + (dx * .5).toFixed(0) + "px," + (dy * .5 - 110).toFixed(0) + "px) scale(1.25) rotate(-28deg)", opacity: 1, offset: .55 },
-        { transform: "translate(" + dx.toFixed(0) + "px," + dy.toFixed(0) + "px) scale(.3) rotate(25deg)", opacity: .9 }
-      ], { duration: 820, easing: "cubic-bezier(.45,0,.55,1)" }, function () {
-        d.remove(); gulp();
-        var r = UI.launcher.getBoundingClientRect(); confetti(r.left + r.width / 2, r.top + 6, 14, .7);
-      });
-    }
-    function wake(btn) {
-      if (!on() || !btn) return;
-      play(btn, [{ transform: "scale(1)" }, { transform: "scale(1.08) rotate(-1.5deg)" }, { transform: "scale(.97) rotate(.5deg)" }, { transform: "scale(1)" }], { duration: 520, easing: "ease-out" });
-      btn.classList.remove("rs-shine"); void btn.offsetWidth; btn.classList.add("rs-shine");
-      setTimeout(function () { try { btn.classList.remove("rs-shine"); } catch (e) {} }, 800);
-    }
-    function celebrate(head, big) {
-      if (!on() || !head) return;
-      function wave(n, pw) {
-        try {
-          var sv = head.querySelector("svg"); if (!sv || !sv.isConnected) return;
-          var r = sv.getBoundingClientRect(); confetti(r.left + r.width / 2, r.top + r.height / 2, n, pw);
-        } catch (e) {}
-      }
-      setTimeout(function () { wave(big ? 56 : 40, big ? 1.35 : 1.15); }, big ? 900 : 420);
-      if (big) setTimeout(function () { wave(26, .9); }, 1250);
-    }
-    function fold(card) {
-      // Detach the closing panel from the live UI (no .rs-panel class, no ids) and fold it into the launcher.
+    function textWidth(s) {
       try {
-        if (!on()) { card.remove(); return; }
-        var cs = getComputedStyle(card), r = card.getBoundingClientRect();
-        card.querySelectorAll("[id]").forEach(function (n) { n.removeAttribute("id"); });
-        card.removeAttribute("role"); card.setAttribute("aria-hidden", "true"); card.inert = true;
-        card.setAttribute("style", "position:fixed;margin:0;left:" + r.left + "px;top:" + r.top + "px;width:" + r.width + "px;height:" + r.height + "px;box-sizing:border-box;z-index:2147483646;overflow:hidden;display:flex;flex-direction:column;pointer-events:none;transform-origin:bottom right;" +
-          "background:" + cs.backgroundColor + ";border:" + cs.border + ";border-radius:" + cs.borderRadius + ";box-shadow:" + cs.boxShadow + ";font-family:" + cs.fontFamily + ";font-size:" + cs.fontSize + ";line-height:" + cs.lineHeight + ";color:" + cs.color);
-        card.className = "rs-leaving";
-        play(card, [{ opacity: 1, transform: "none" }, { opacity: .9, transform: "translate(-3px,-6px) scale(1.01) rotate(-.6deg)", offset: .25 }, { opacity: 0, transform: "translate(14px,46px) scale(.72) rotate(3deg)" }],
-          { duration: 300, easing: "cubic-bezier(.5,0,.75,0)" }, function () { card.remove(); });
-      } catch (e) { try { card.remove(); } catch (e2) {} }
+        var cv = document.createElement("canvas").getContext("2d");
+        cv.font = 'bold 13px Verdana,Geneva,"DejaVu Sans",sans-serif';
+        return Math.ceil(cv.measureText(s).width);
+      } catch (e) { return s.length * 9; }
     }
-    function hello(b) {
-      if (!on() || !b) return;
-      setTimeout(function () { try { b.classList.add("rs-hello"); setTimeout(function () { b.classList.remove("rs-hello"); }, 1000); } catch (e) {} }, 700);
+    // Where everything sits, measured from the dock as it is now: it can move, and
+    // the card and toasts come and go while a job runs.
+    function place() {
+      try {
+        var c = cur; if (!c || c.out || document.hidden) return;   // leaving: stays where it was
+        var L = c.layer, lr = L.getBoundingClientRect();
+        if (!lr.width || !lr.height) return;                  // PromptPort is hidden on this page
+        var w = L.offsetWidth, h = L.offsetHeight, k = w / lr.width;
+        var dk = UI.launcher && UI.launcher.getBoundingClientRect();
+        var b = dockBtn(c.tool), r = b && !b.hidden ? b.getBoundingClientRect() : dk;
+        var x = w - 38, y = h / 2, dl = w - 64;
+        if (dk && dk.width && r) {
+          x = (r.left + r.width / 2 - lr.left) * k; y = (r.top + r.height / 2 - lr.top) * k;
+          dl = (dk.left - lr.left) * k;
+        }
+        var d = Math.ceil(2 * Math.max(Math.hypot(x, y), Math.hypot(w - x, y), Math.hypot(x, h - y), Math.hypot(w - x, h - y))) + 48;
+        // The pill sits beside the working button; at the bottom, centred, when the
+        // card is open, a toast is showing or there is no room beside the dock.
+        var card = UI.card && UI.card.isConnected ? UI.card.getBoundingClientRect() : null;
+        var ts = UI.root.querySelector(".rs-toasts");
+        var low = !!card || !!(ts && ts.firstChild) || dl - 24 < c.nat;
+        var pr = Math.round(w - dl + 12), pt = Math.round(Math.max(12, Math.min(h - 46, y - 17))), nopill = false;
+        if (low) {
+          var edge = card ? (card.left - lr.left) * k : dl;   // our own UI starts here …
+          var down = (Math.max(card ? card.bottom : 0, dk ? dk.bottom : 0) - lr.top) * k;   // … and ends here
+          var clear = down < h - (UI.host.hasAttribute("data-pp-lift") ? 98 : 24) - 48;     // the pill fits underneath it
+          // Centred in the window; in the part beside our UI if that is in the way (unless only underneath has the room).
+          pr = w / 2 + c.nat / 2 + 12 > edge && (edge - 24 >= c.nat || !clear) ? Math.max(12, Math.round(w - edge + 12)) : 12;
+          nopill = w - pr - 12 < 140;                         // no room at all: the card's own status line and the dock's ring say it
+        }
+        var key = [Math.round(x), Math.round(y), d, low, pr, pt, nopill].join();
+        if (key === c.key) return;
+        c.key = key;
+        L.style.setProperty("--tk-x", x.toFixed(1) + "px"); L.style.setProperty("--tk-y", y.toFixed(1) + "px");
+        L.style.setProperty("--tk-d", d + "px");
+        L.style.setProperty("--tk-pr", pr + "px"); L.style.setProperty("--tk-pt", pt + "px");
+        L.classList.toggle("rs-tk-low", low); L.classList.toggle("rs-tk-nopill", nopill);
+      } catch (e) {}
     }
-    function portScene(srcName, dstName) {
-      var anim = on();
-      var cube = function (k) {
-        var begin = (k * 0.6).toFixed(1) + "s";
-        return '<g opacity="' + (anim ? 0 : 1) + '"' + (anim ? '' : ' transform="translate(160 22)"') + '><path d="M-7 -3l7-4 7 4v8l-7 4-7-4z" fill="#fff" stroke="#1a1a1a" stroke-width="1.6" stroke-linejoin="round"/><path d="M-7 -3l7 4 7-4M0 1v8" fill="none" stroke="#1a1a1a" stroke-width="1.3"/>' +
-          (anim ? '<animateMotion dur="1.8s" begin="' + begin + '" repeatCount="indefinite" path="M98 62 C140 -8 180 -8 222 62" keyPoints="0;1" keyTimes="0;1" calcMode="spline" keySplines=".45 0 .55 1"/>' +
-            '<animate attributeName="opacity" dur="1.8s" begin="' + begin + '" repeatCount="indefinite" values="0;1;1;0" keyTimes="0;.12;.86;1"/>' : '') + '</g>';
-      };
-      var card = function (x, label, cls) {
-        return '<g' + (cls ? ' class="' + cls + '"' : '') + '><path d="M' + x + ' 46c1-3 72-4 74 0s2 40 0 42-72 2-74 0-1-39 0-42z" fill="' + (cls ? '#fff' : '#f7f7f7') + '" stroke="#1a1a1a" stroke-width="2"/>' +
-          '<path d="M' + (x + 12) + ' 62h50M' + (x + 12) + ' 70h38M' + (x + 12) + ' 78h44" stroke="#cfcfcf" stroke-width="3" stroke-linecap="round"/>' +
-          '<text x="' + (x + 37) + '" y="104" text-anchor="middle" font-family="Verdana,Geneva,sans-serif" font-size="11" font-weight="bold" fill="#1a1a1a">' + esc(label) + '</text></g>';
-      };
-      return '<svg class="rs-port" viewBox="0 0 320 112" aria-hidden="true">' +
-        card(22, srcName, "") + card(224, dstName, "rs-port-dst") +
-        '<path class="rs-port-path" d="M98 62 C140 -8 180 -8 222 62" fill="none" stroke="#1a1a1a" stroke-width="1.8" stroke-linecap="round"/>' +
-        '<path class="rs-port-spark" d="M160 46l2 5 5 2-5 2-2 5-2-5-5-2 5-2z" fill="#1a1a1a"/>' +
-        '<path class="rs-port-spark s2" d="M196 14l1.4 3.4 3.4 1.4-3.4 1.4-1.4 3.4-1.4-3.4-3.4-1.4 3.4-1.4z" fill="#22c55e"/>' +
-        cube(0) + (anim ? cube(1) + cube(2) : '') + '</svg>';
+    // Follow the dock and the card, but only while somebody can see it.
+    function follow() {
+      clearInterval(tick); tick = null;
+      if (cur && !document.hidden) { place(); tick = setInterval(place, TICK_MS); }
     }
-    return { on: on, burst: burst, confetti: confetti, fly: fly, noteCta: noteCta, wake: wake, celebrate: celebrate, fold: fold, hello: hello, portScene: portScene, gulp: gulp };
+    function end(c) {
+      try { c.layer.remove(); } catch (e) {}
+      if (cur === c) { cur = null; follow(); }
+    }
+    function pillText() { return String(ppBusyText()).replace(/\.\s.*$/, ""); }   // its first sentence only
+    // ppLock took the lock, or a preview started (then with its own text).
+    function lock(kind, say) {
+      tok++;
+      if (!UI.root || !UI.launcher) return;                   // no PromptPort UI on this page: nothing to draw
+      var tool = TOOL[kind] || "export";
+      // Find reads the Prompt section under the "export" lock: that one starts at Find.
+      if (kind === "export" && UI.card && currentTab === "find") tool = "find";
+      var text = say || pillText();
+      var c = cur, fresh = !c;
+      if (fresh) {
+        c = { layer: el("div", "rs-tk"), box: el("div", "rs-tk-pillbox"), label: el("span", "rs-tk-text"), at: Date.now(), out: false };
+        var tint = el("i", "rs-tk-tint"), dot = el("i", "rs-tk-dot"), pill = el("div", "rs-tk-pill");
+        tint.setAttribute("aria-hidden", "true"); dot.setAttribute("aria-hidden", "true");
+        pill.setAttribute("role", "status");
+        pill.appendChild(dot); pill.appendChild(c.label); c.box.appendChild(pill);
+        c.layer.appendChild(tint); c.layer.appendChild(c.box);
+        rings(c, true);
+        cur = c;
+      } else if (c.out) {                                     // it was leaving: it grows again
+        c.out = false; c.at = Date.now(); c.layer.classList.remove("rs-tk-out"); rings(c, true);
+      }
+      c.tool = tool; c.key = ""; c.nat = textWidth(text) + 50;   // + dot, gap, padding, border
+      if (fresh) {
+        UI.root.appendChild(c.layer);
+        // The words follow a beat after the live region, so they are announced.
+        setTimeout(function () { if (!c.label.textContent) c.label.textContent = text; }, 30);
+      } else c.label.textContent = text;
+      if (!wired) {
+        wired = true;
+        window.addEventListener("resize", place);
+        document.addEventListener("visibilitychange", follow);
+      }
+      follow();
+    }
+    // ppUnlock released it (done, failed or cancelled alike).
+    function stop() {
+      var my = ++tok, c = cur; if (!c) return;
+      if (document.hidden) { end(c); return; }                // nobody is looking
+      setTimeout(function () {
+        if (my !== tok || cur !== c) return;
+        if (document.hidden || reduceMotion()) { end(c); return; }
+        c.out = true; rings(c, false); c.layer.classList.add("rs-tk-out");
+        setTimeout(function () { if (my === tok) end(c); }, OUT_MS);
+      }, Math.max(0, MIN_MS - (Date.now() - c.at)));
+    }
+    // A Magic Port run waits for its tab: the rings rest and the pill says so.
+    function pause(on) {
+      var c = cur; if (!c || c.out) return;
+      var text = on ? "Paused. Bring this tab to the front." : pillText();
+      rings(c, !on);
+      c.label.textContent = text; c.nat = textWidth(text) + 50; c.key = "";
+      place();
+    }
+    return { lock: lock, stop: stop, pause: pause, place: place };
   })();
-
 
   var panel = null;        // the scrollable content body of the current panel
   var currentTab = null;
@@ -4786,21 +4786,21 @@
     catch (e) { return false; }
   }
 
-  // Kept apart from RS_CSS so the base look stays byte-identical: only hosts
-  // marked data-pp-lift (Rezolv panels) move up, by 74px, above their save bar.
+  // Hosts marked data-pp-lift (Rezolv panels, the POC editor) have a save bar
+  // along the bottom: the dock and the card keep clear of it (74px more).
   var RS_LIFT_CSS =
-    ":host([data-pp-lift]) .rs-launcher{bottom:96px}" +
-    ":host([data-pp-lift]) .rs-panel{bottom:174px;max-height:min(780px,calc(100vh - 192px))}" +
-    ":host([data-pp-lift]) .rs-toasts{bottom:168px}" +
-    ":host([data-pp-lift][data-pp-coexist]) .rs-launcher{bottom:170px}" +
-    ":host([data-pp-lift][data-pp-coexist]) .rs-panel{bottom:248px;max-height:min(780px,calc(100vh - 266px))}";
+    ":host([data-pp-lift]){--pp-bot:86px}" +
+    ":host([data-pp-lift][data-pp-coexist]){--pp-bot:170px}";
   var PP_HOST_ID = "promptport-host-v41";
   var PP_VERSION = (function () { try { return chrome.runtime.getManifest().version || "4.1.0"; } catch (e) { return "4.1.0"; } })();
+  // This copy's id, on everything it puts on the page: another copy's things are never touched.
+  var PP_ME = (function () { try { return window.PPSettings.me || "1"; } catch (e) { return "1"; } })();
   // Another PromptPort build in the same browser (4.0's host is a
   // div[id$="-studio-host"] under <body>; older ones used #promptport-host)
   // sits in the same bottom-right corner: mark our host so the CSS moves this
   // launcher above that one and the panel beside (or above) it. Re-checked
-  // when <body>'s direct children change (cheap: no subtree).
+  // when <body>'s direct children change (cheap: no subtree). Only the latest
+  // copy is used (settings.js), so this matters only if the other one is still seen.
   // "5.0.2" < "5.1.0" (numeric parts); a missing / unreadable version counts as not older.
   function ppVersionLess(a, b) {
     if (!a || !b) return false;
@@ -4816,16 +4816,17 @@
     try {
       var kids = [].slice.call(document.body ? document.body.children : []).concat([].slice.call(document.documentElement.children));
       return kids.some(function (h) {
-        if (h === UI.host || h.tagName !== "DIV") return false;
-        if (/-studio-host$/.test(h.id || "") || h.id === "promptport-host") return true;
+        if (h === UI.host || h.tagName !== "DIV" || h.hasAttribute("data-pp-copy")) return false;
+        if (/-studio-host$/.test(h.id || "") || h.id === "promptport-host") return getComputedStyle(h).display !== "none";
         // An OLDER build with the same host id (e.g. v5.0.x installed beside this
         // one): this newer copy moves up so the two launchers don't sit on top of
         // each other. Only the newer one moves, so two copies never both jump.
-        return h.id === PP_HOST_ID && ppVersionLess(h.getAttribute("data-pp-version"), PP_VERSION);
+        return h.id === PP_HOST_ID && ppVersionLess(h.getAttribute("data-pp-version"), PP_VERSION) && getComputedStyle(h).display !== "none";
       });
     } catch (e) { return false; }
   }
   function ppCoexistSync() {
+    try { window.PPSettings.recheck(); } catch (e) {}
     try { if (UI.host) UI.host.toggleAttribute("data-pp-coexist", ppOtherHost()); } catch (e) {}
   }
   function ppCoexistWatch() {
@@ -4842,36 +4843,17 @@
   }
   // Press feedback for buttons and CTAs: a quick trackpad tap or a key press is
   // too short for :active to show, so the pressed look is held for at least
-  // ~120 ms, then the button springs back (rs-pop). A ripple spreads from the
-  // touch point (the centre for keys). Purely visual; clicks are untouched.
+  // ~120 ms, then released. Purely visual; clicks are untouched.
   function ppWirePress(root) {
     var SEL = ".rs-btn,.rs-cta";
     var cur = null, downAt = 0;
     function usable(b) { return b && !b.disabled && b.getAttribute("aria-disabled") !== "true"; }
-    function ripple(b, x, y) {
-      if (reduceMotion()) return;
-      try {
-        var r = b.getBoundingClientRect();
-        var wrap = b.querySelector(":scope > .rs-rip-wrap");
-        if (!wrap) { wrap = document.createElement("span"); wrap.className = "rs-rip-wrap"; wrap.setAttribute("aria-hidden", "true"); b.insertBefore(wrap, b.firstChild); }
-        var dot = document.createElement("span"); dot.className = "rs-rip";
-        // the ripple layer sits inside the border: measure from the padding box
-        var px = x == null ? b.clientWidth / 2 : x - r.left - b.clientLeft, py = y == null ? b.clientHeight / 2 : y - r.top - b.clientTop;
-        dot.style.left = px + "px"; dot.style.top = py + "px";
-        var cw = b.clientWidth, ch = b.clientHeight;
-        var far = Math.max(Math.hypot(px, py), Math.hypot(cw - px, py), Math.hypot(px, ch - py), Math.hypot(cw - px, ch - py));
-        dot.style.setProperty("--rs-rip-s", String(Math.ceil(far / 5) + 1));
-        wrap.appendChild(dot);
-        setTimeout(function () { try { dot.remove(); if (!wrap.firstChild) wrap.remove(); } catch (e) {} }, 650);
-      } catch (e) {}
-    }
-    function press(b, x, y) {
+    function press(b) {
       if (!usable(b)) return;
       if (cur && cur !== b) release(true);
       cur = b; downAt = Date.now();
-      b._ppPress = (b._ppPress || 0) + 1;   // a newer press on this button voids its pending release / pop timers
-      b.classList.remove("rs-pop"); b.classList.add("rs-pressed");
-      ripple(b, x, y);
+      b._ppPress = (b._ppPress || 0) + 1;   // a newer press on this button voids its pending release
+      b.classList.add("rs-pressed");
     }
     function release(now) {
       var b = cur; if (!b) return;
@@ -4880,23 +4862,19 @@
       setTimeout(function () {
         if (b._ppPress !== id) return;
         b.classList.remove("rs-pressed");
-        if (reduceMotion() || !b.isConnected) return;
-        // rs-popped (animation:none) stays, so dropping rs-pop never replays the tile's entrance animation
-        void b.offsetWidth; b.classList.add("rs-popped", "rs-pop");
-        setTimeout(function () { if (b._ppPress === id) b.classList.remove("rs-pop"); }, 480);
       }, wait);
     }
     root.addEventListener("pointerdown", function (e) {
       if (e.button !== 0) return;
       var b = e.target && e.target.closest && e.target.closest(SEL);
-      if (b) press(b, e.clientX, e.clientY);
+      if (b) press(b);
     }, true);
     ["pointerup", "pointercancel"].forEach(function (ty) { root.addEventListener(ty, function () { release(false); }, true); });
     window.addEventListener("pointerup", function () { release(false); }, true);
     root.addEventListener("keydown", function (e) {
       if ((e.key !== "Enter" && e.key !== " ") || e.repeat) return;
       var b = e.target && e.target.closest && e.target.closest(SEL);
-      if (b && b === e.target) { press(b, null, null); if (e.key === "Enter") release(false); }
+      if (b && b === e.target) { press(b); if (e.key === "Enter") release(false); }
     }, true);
     window.addEventListener("keyup", function (e) { if (e.key === " ") release(false); }, true);
     root.addEventListener("focusout", function (e) { if (cur && e.target === cur) release(false); }, true);
@@ -4912,11 +4890,11 @@
     // A distinct id and a version mark, so this build never shares (or fights
     // over) the host of an older PromptPort installed in the same browser.
     host.id = PP_HOST_ID;
-    try { host.setAttribute("data-pp-version", PP_VERSION); } catch (e) {}
+    try { host.setAttribute("data-pp-version", PP_VERSION); host.setAttribute("data-pp-copy", PP_ME); } catch (e) {}
     try { host.style.all = "initial"; } catch (e) {}
     var root = host.attachShadow({ mode: "closed" });   // closed: the page can't reach in via host.shadowRoot (UI.root keeps our reference)
     var st = document.createElement("style");
-    st.textContent = RS_CSS + RS_LIFT_CSS;
+    st.textContent = RS_CSS + RS_LIFT_CSS + RS_EXTRA.join("");
     root.appendChild(st);
     // Rezolv voicebot panels (production + QA) have a fixed save bar along the
     // bottom (Review / Discard / Save): lift the launcher, panel and toasts
@@ -4926,7 +4904,10 @@
           !/^\/client(?:\/|$)/.test(location.pathname || "")) host.setAttribute("data-pp-lift", "");
       // POC template editor: its Cancel / Save changes bar sits along the bottom too.
       if (isPoc()) host.setAttribute("data-pp-lift", "");
+      if (window.PPHost && window.PPHost.layout() === "dash5") host.setAttribute("data-pp-ringg", "");
     } catch (e) {}
+    var seen = function () { host.toggleAttribute("data-pp-hidden", document.hidden); };
+    seen(); document.addEventListener("visibilitychange", seen);
     // Live under <html>, not <body>: a body with transform/filter/contain would
     // otherwise become the containing block of our position:fixed UI.
     (document.documentElement || document.body).appendChild(host);
@@ -4938,14 +4919,6 @@
     try { new MutationObserver(syncZoom).observe(document.documentElement, { attributes: true, attributeFilter: ["style", "class"] }); } catch (e) {}
     ppCoexistWatch();
     ppWirePress(root);
-    root.addEventListener("pointerdown", function (e) {
-      try {
-        var t = e.target && e.target.closest && e.target.closest(".rs-btn,.rs-cta,.rs-tab,.rs-launcher,.rs-check,.rs-linkic,.rs-dropzone,.rs-textbtn,.rs-x,.rs-choice");
-        if (!t || t.disabled || t.getAttribute("aria-disabled") === "true") return;
-        if (t.classList.contains("rs-cta")) FX.noteCta(t);
-        FX.burst(e.clientX, e.clientY, null, t.classList.contains("rs-cta") || t.classList.contains("rs-btn-primary") ? 11 : 8);
-      } catch (err) {}
-    }, true);
     // Busy lock: controls drawn while a job runs are disabled too, and a click /
     // drop that still reaches one is stopped with a short explanation.
     try {
@@ -5002,26 +4975,8 @@
     } catch (e) {}
   }
 
-  // Launcher pill (formerly the FAB).
-  // The launcher tucks itself into the right wall after a spell of inactivity,
-  // leaving a small pulsing sliver. Clicking the sliver brings it out and opens the panel.
-  var _tuckTimer = null;
-  var TUCK_MS = 7000;
-  function tuckLauncher() {
-    if (UI.launcher && !UI.card) UI.launcher.classList.add("rs-tucked");
-  }
-  // The idle countdown never tucks it away from under keyboard focus or a resting mouse.
-  function autoTuck() {
-    try { if (UI.launcher && ((UI.root.activeElement === UI.launcher && UI.launcher.matches(":focus-visible")) || UI.launcher.matches(":hover"))) return; } catch (e) {}
-    tuckLauncher();
-  }
-  function untuckLauncher() {
-    if (UI.launcher) UI.launcher.classList.remove("rs-tucked");
-  }
-  function resetTuckTimer() {
-    clearTimeout(_tuckTimer);
-    _tuckTimer = setTimeout(autoTuck, TUCK_MS);
-  }
+  // The dock (UI.launcher: it replaced the launcher pill and the card's tab strip).
+  // It is always in sight, and can be dragged up and down (dockPlace).
 
   // ---- only inside the dashboard app -------------------------------------
   // On the 2-field panel host the scripts load on every page of the host (so
@@ -5038,7 +4993,7 @@
   function ppShowHost(on) {
     try {
       if (!UI.host) return;
-      if (on) UI.host.style.removeProperty("display"); else UI.host.style.setProperty("display", "none", "important");
+      if (on) { UI.host.style.removeProperty("display"); ppCoexistSync(); } else UI.host.style.setProperty("display", "none", "important");
     } catch (e) {}
   }
   // Re-checked on in-app navigation: show the launcher inside the app, hide it
@@ -5048,6 +5003,8 @@
     var p = location.pathname;
     if (p === _appPath || _mpRun) return;
     _appPath = p;
+    dockSync();   // another bot: its own not-saved state
+    aboutBotLook();
     if (ppInApp() && ppPanelOn()) { ensureUI(); ppShowHost(true); }
     else { if (UI.card) closePanel(); ppShowHost(false); }
   }
@@ -5058,43 +5015,16 @@
     var root = ensureHost();
     // The page took our host out (and keepHost gave up for now): put it back.
     try { if (UI.host && !UI.host.isConnected && document.documentElement) document.documentElement.appendChild(UI.host); } catch (e) {}
-    if (UI.launcher) return;
-    var b = el("button", "rs-launcher");
-    b.innerHTML = IC.star + '<span class="rs-badge"></span><span class="rs-ver" aria-hidden="true">' + esc("v" + PP_VERSION) + '</span>';
-    b.title = "PromptPort v" + PP_VERSION;
-    b.setAttribute("aria-label", "PromptPort v" + PP_VERSION);
-    b.setAttribute("aria-expanded", "false");
-    UI.badge = b.querySelector(".rs-badge");
-    var lastPtr = "", ptrAt = 0, kbDown = false;
-    b.addEventListener("pointerdown", function (e) { lastPtr = e.pointerType || ""; ptrAt = Date.now(); });
-    b.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" || e.key === " ") kbDown = true;
-      else if (b.classList.contains("rs-tucked")) { untuckLauncher(); clearTimeout(_tuckTimer); }   // any key while focused brings it out
-    });
-    b.addEventListener("click", function (e) {
-      var ptr = e.pointerType || lastPtr, kb = kbDown; lastPtr = ""; kbDown = false;
-      // A click on the tucked sliver slides the pill out AND opens the panel in
-      // one go (it used to need a second click, which often landed on the page).
-      if (b.classList.contains("rs-tucked")) untuckLauncher();
-      if (UI.card) closePanel(e.detail === 0);
-      else {
-        openPanel();
-        if (e.detail === 0) setTimeout(function () { var a = UI.card && UI.card.querySelector(".rs-tab.active"); if (a) a.focus(); }, 0);
-      }
-      resetTuckTimer();
-    });
-    // Hovering or focusing keeps it out; the idle countdown restarts on leave.
-    b.addEventListener("mouseenter", function () { clearTimeout(_tuckTimer); });
-    b.addEventListener("mouseleave", function () { resetTuckTimer(); });
-    b.addEventListener("focus", function () { if (Date.now() - ptrAt > 500) untuckLauncher(); clearTimeout(_tuckTimer); });   // a press focuses it too: the click decides then
-    b.addEventListener("blur", function () { kbDown = false; if (!b.matches(":hover")) resetTuckTimer(); });
+    if (UI.launcher) { dockSync(); return; }
+    var b = buildDock();
     root.appendChild(b);
     UI.launcher = b;
+    dockSync();
+    try { dockPlace(window.PPSettings.dock()); window.PPSettings.onDock(function (y) { if (!_dockMoving) dockPlace(y); }); } catch (e) {}
+    window.addEventListener("resize", dockMoved);
     wireEscape(root);
     // The toast live region exists before its first message, so it is announced.
     if (!root.querySelector(".rs-toasts")) { var tw = el("div", "rs-toasts"); tw.setAttribute("role", "status"); tw.setAttribute("aria-live", "polite"); root.appendChild(tw); }
-    FX.hello(b);
-    resetTuckTimer(); // start the 7s countdown; it tucks if left idle
     mpInterruptNotice();   // a migration on this bot was cut off by a reload / login redirect
   }
 
@@ -5117,13 +5047,299 @@
       if (e.target !== document.body && e.target !== document.documentElement) return;
       e.preventDefault(); if (!mpAckBlocks()) closePanel(true);
     });
+    window.addEventListener("pointerdown", closeOnOutside, true);
+  }
+  // A press anywhere outside the dock and the card closes the card, like ✕. Not
+  // for a scrollbar, the right mouse button or PromptPort's own presses. The page
+  // gets the press as usual. What the card held stays (see "Work kept in memory").
+  function closeOnOutside(e) {
+    if (!UI.card || !e.isTrusted || e.button || rgOwn(e)) return;
+    var t = e.target;
+    try {
+      if (t && t.nodeType === 1) {
+        var root = t === document.documentElement, b = t.getBoundingClientRect();
+        var x = root ? e.clientX : e.clientX - b.left - t.clientLeft, y = root ? e.clientY : e.clientY - b.top - t.clientTop;
+        if ((t.clientWidth && x >= t.clientWidth && t.scrollHeight > t.clientHeight) || (t.clientHeight && y >= t.clientHeight && t.scrollWidth > t.clientWidth)) return;
+      }
+    } catch (x) {}
+    closePanel(false);
   }
 
-  function updateBadge(n, total) {
-    if (UI.badge && total != null) {
-      UI.badge.textContent = n + "/" + total; UI.badge.title = n + " of " + total + " sections found on this page";
-      if (UI.launcher) UI.launcher.setAttribute("aria-label", "PromptPort — " + n + " of " + total + " sections found on this page");
+  // ---- dock -------------------------------------------------------------------
+  // nav.rs-launcher.rs-dock (UI.launcher) holds one round button per tool:
+  //   button.rs-tab#rs-tab-export | #rs-tab-import | #rs-tab-find   (UI.dock[name])
+  //     svg.rs-tab-ic · svg.rs-tab-ring · span.rs-tab-dot · span.rs-tip
+  // States (classes, all set by dockSync):
+  //   on the nav:     rs-dock-open (a card is open) · rs-drag · rs-fileover
+  //   on a button:    active (its card is open; aria-expanded="true") ·
+  //                   rs-busy (its task runs: spinner ring) · rs-dirty (amber dot)
+  // Find is [hidden] while the Main Prompt switch is off.
+  var DOCK_TOOLS = [["export", "Export", "exp"], ["import", "Import", "imp"], ["find", "Find", "find"]];
+  function dockBtn(name) { try { return (UI.dock && UI.dock[name]) || null; } catch (e) { return null; } }
+  function dockOpen(name) {
+    if (name === "import") renderImportHome();
+    else if (name === "find") renderFindReplace();
+    else openPanel();
+  }
+  // Which tool the running task belongs to (the busy lock's kind; a Magic Port
+  // migration and a keys import both belong to Import).
+  function dockBusyTool() {
+    var k = null;
+    try { k = ppBusy(); } catch (e) {}
+    if (k === "export") return _ppBusy && _ppBusy.tool || "export";
+    if (k === "replace") return "find";
+    if (k === "import" || k === "migrate") return "import";
+    try { if (_mpRun || _akBusy) return "import"; } catch (e) {}
+    if (UI._reading && UI.card && currentTab === "export") return "export";   // Refresh preview is reading
+    return null;
+  }
+  // "Not saved yet": PromptPort wrote to this bot's page (an import, a keys
+  // import that didn't end in a save, an Undo, a Replace all) and no save has
+  // been confirmed since. Kept per bot, like the backup; cleared by a confirmed
+  // "Saved." (dockSaved), and for Find also by an Undo replace that puts back
+  // the saved text. "keys" (post-call analysis keys) shows on Import too: Ringg
+  // saves them with the analysis card's own Save, apart from the prompt.
+  var _dockDirty = { "import": null, find: null, keys: null };
+  var _dockSaves = 0;   // saves of the prompt seen so far (an Undo replace after one is a new change)
+  function dockDirty(tool, on, at) {   // at: the bot it was written on (default: the one on the page)
+    at = at || ppHere();
+    try { _dockDirty[tool] = on ? { botId: at.botId, pageKey: at.pageKey, seen: false, clean: 0 } : null; } catch (e) { _dockDirty[tool] = null; }
+    if (on) { dockLook(); setTimeout(dockLook, 200); }   // at once: the page may be saved before the first check
+    dockSync();
+  }
+  function dockHere(k) { try { var d = _dockDirty[k]; return !!(d && backupIsHere(d)); } catch (e) { return false; } }
+  function dockIsDirty(tool) { return dockHere(tool) || (tool === "import" && dockHere("keys")); }
+  function dockKeysApart() { try { return akPlatform() === "ringg"; } catch (e) { return false; } }
+  function dockSaved(keysOnly) {
+    var apart = dockKeysApart();
+    if (!(apart && keysOnly)) { _dockDirty["import"] = null; _dockDirty.find = null; _dockSaves++; }
+    if (!apart || keysOnly) _dockDirty.keys = null;
+    dockSync(); aboutBotLook();
+  }
+  // The page can also be saved by hand (its own Save). While a dot shows, look
+  // every 1.5 s: once the page has shown unsaved changes and then shows none
+  // (twice in a row, and not while a task runs), the dot goes. A page that never
+  // showed any (an Undo back to the saved text) gets four looks.
+  var _dockWatch = null;
+  function dockPageUnsaved() {   // true / false / null (can't tell on this page)
+    try {
+      if (isTwoField() && d2NewUi()) return !!window.MagicPortDom.v2SaveBar();
+      var b = findDash5SaveButton();
+      return b ? !isBtnDisabled(b) : null;
+    } catch (e) { return null; }
+  }
+  function dockUnsaved(k) {
+    if (k !== "keys" || !dockKeysApart()) return dockPageUnsaved();
+    if (!akRinggBox()) return null;   // the card is not on the page: nothing to tell from
+    try { var why = akRinggUnsaved(); return !why ? false : /unsaved changes|since it was last saved/.test(why) ? true : null; } catch (e) { return null; }
+  }
+  function dockLook(count) {   // count: the timer's look, the only one that may clear a dot
+    ["import", "find", "keys"].forEach(function (k) {
+      if (!dockHere(k)) return;
+      var d = _dockDirty[k], u = dockUnsaved(k);
+      if (u === true) { d.seen = true; d.clean = 0; }
+      else if (u === false && count === true && ++d.clean >= (d.seen ? 2 : 4)) {
+        _dockDirty[k] = null; if (k !== "keys" && d.seen) _dockSaves++;
+        dockSync();
+      }
+    });
+  }
+  function dockWatchSave() {
+    var on = dockIsDirty("import") || dockIsDirty("find");
+    if (!on) { clearInterval(_dockWatch); _dockWatch = null; return; }
+    if (_dockWatch) return;
+    _dockWatch = setInterval(function () {
+      if (document.hidden) return;   // nobody is looking
+      if (!(dockIsDirty("import") || dockIsDirty("find"))) { clearInterval(_dockWatch); _dockWatch = null; return; }
+      if (dockBusyTool()) { ["import", "find", "keys"].forEach(function (k) { if (_dockDirty[k]) _dockDirty[k].clean = 0; }); return; }
+      dockLook(true);
+    }, 1500);
+  }
+  function dockSync() {
+    try {
+      var d = UI.launcher; if (!d || !UI.dock) return;
+      var busy = dockBusyTool(), open = UI.card ? currentTab : null;
+      var a = UI.root && UI.root.activeElement, at = a && d.contains(a) && a.id ? a.id.replace("rs-tab-", "") : (open || UI._dockAt || "export");
+      DOCK_TOOLS.forEach(function (T) {
+        var name = T[0], b = UI.dock[name]; if (!b) return;
+        var vis = name !== "find" || ppOn("prompt");
+        if (b.hidden === vis) b.hidden = !vis;
+        if (!vis && at === name) at = "export";
+        var on = open === name, wk = busy === name, dirty = !wk && dockIsDirty(name);
+        b.classList.toggle("active", on); b.classList.toggle("rs-busy", wk); b.classList.toggle("rs-dirty", dirty);
+        b.setAttribute("aria-expanded", on ? "true" : "false");
+        if (on) b.setAttribute("aria-controls", "rs-tabpanel"); else b.removeAttribute("aria-controls");
+        var label = T[1] + (wk ? ", in progress" : dirty ? ", not saved yet" : "");
+        if (b.getAttribute("aria-label") !== label) b.setAttribute("aria-label", label);
+        // With a card open the dark tooltip would lie on the card: the plain title names the other tools then.
+        var tt = open && !on ? T[1] : "";
+        if (b.title !== tt) b.title = tt;
+      });
+      d.classList.toggle("rs-dock-open", !!open);
+      DOCK_TOOLS.forEach(function (T) { var b = UI.dock[T[0]]; if (b) b.tabIndex = T[0] === at ? 0 : -1; });
+      UI.host.style.setProperty("--pp-dh", UI.dock.find.hidden ? "94px" : "138px");
+      dockWatchSave();
+    } catch (e) {}
+  }
+  // A dock button was pressed: the open tool closes, another tool opens.
+  function dockActivate(name, kb) {
+    UI._dockAt = name;
+    if (UI.card && UI.card.isConnected && currentTab === name) { closePanel(kb); return; }
+    if (UI.card && mpAckBlocks()) return;   // the "Not imported" report waits for its acknowledgement
+    UI._kbTab = !!kb;
+    dockOpen(name);
+    if (kb) setTimeout(function () { UI._kbTab = false; }, 120); else UI._kbTab = false;
+    dockSync();
+  }
+  // ---- where the dock sits -------------------------------------------------
+  // A fraction of the room it can move in (0 top … 1 bottom, middle until it is
+  // moved), kept in chrome.storage.local (settings.js) and shared by all tabs. It
+  // goes on the host as --pp-y; the CSS works out the rest, so a resized or zoomed
+  // window, a save bar or a hidden Find button can't push the dock off the screen.
+  var _dockMoving = false, _dockSaveT = null;
+  function dockPlace(y) {
+    var s = UI.host.style;
+    if (typeof y === "number" && y >= 0 && y <= 1) s.setProperty("--pp-y", String(y)); else s.removeProperty("--pp-y");
+    dockMoved();
+  }
+  function dockMoved() {   // what stands beside the dock follows it
+    try { var tw = UI.root.querySelector(".rs-toasts"); if (tw && tw.firstChild) placeToasts(tw); } catch (e) {}
+    ppTakeover.place();
+  }
+  // Its range right now, in its own pixels, measured from the CSS itself.
+  function dockRoom() {
+    var d = UI.launcher, s = UI.host.style, was = s.getPropertyValue("--pp-y"), now = d.offsetTop;
+    var at = function (y) { s.setProperty("--pp-y", y); return d.offsetTop; };
+    var lo = at("0"), mid = at(".5"), hi = at("1");
+    if (was) s.setProperty("--pp-y", was); else s.removeProperty("--pp-y");
+    return { now: now, lo: lo, hi: hi, zero: 2 * mid - hi };   // zero: where 0 is; lo can lie below it (--pp-min)
+  }
+  function dockMoveTo(room, top) {
+    if (room.hi <= room.zero) return;   // the window is no taller than the dock
+    dockPlace(Math.round((Math.max(room.lo, Math.min(room.hi, top)) - room.zero) / (room.hi - room.zero) * 1e4) / 1e4);
+  }
+  function dockSave() {
+    _dockMoving = false;
+    try { window.PPSettings.saveDock(parseFloat(UI.host.style.getPropertyValue("--pp-y"))); } catch (e) {}
+  }
+  // Dragging starts after 5px up or down; anything less stays a click on the
+  // button. The click that ends a drag is swallowed.
+  function dockDrag(d) {
+    var hold = null, swallow = false, swT = null;
+    function move(e) {
+      if (!hold || e.pointerId !== hold.id) return;
+      if (!e.buttons) { end(e); return; }   // released outside the window
+      var dy = e.clientY - hold.y;
+      if (!hold.room) {
+        if (Math.abs(dy) < 5) return;
+        try { d.setPointerCapture(hold.id); } catch (x) {}
+        clearTimeout(_dockSaveT); _dockMoving = true;
+        hold.k = d.offsetHeight / (d.getBoundingClientRect().height || d.offsetHeight);
+        hold.room = dockRoom();
+        d.classList.add("rs-drag");
+      }
+      dockMoveTo(hold.room, hold.room.now + dy * hold.k);
     }
+    function end(e) {
+      if (!hold || e.pointerId !== hold.id) return;
+      var moved = !!hold.room; hold = null;
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", end, true);
+      window.removeEventListener("pointercancel", end, true);
+      if (!moved) return;
+      d.classList.remove("rs-drag");
+      swallow = true; clearTimeout(swT); swT = setTimeout(function () { swallow = false; }, 350);   // a touch's click comes a little later
+      dockSave();
+    }
+    d.addEventListener("pointerdown", function (e) {
+      swallow = false;
+      if (e.button !== 0 || hold) return;
+      hold = { id: e.pointerId, y: e.clientY, room: null };
+      window.addEventListener("pointermove", move, true);
+      window.addEventListener("pointerup", end, true);
+      window.addEventListener("pointercancel", end, true);
+    });
+    d.addEventListener("click", function (e) {
+      if (!swallow || e.detail === 0) return;   // (a key press on a button is no drag's click)
+      e.preventDefault(); e.stopImmediatePropagation();
+    }, true);
+    // Alt + Up / Down moves it 16px at a time.
+    d.addEventListener("keydown", function (e) {
+      if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown") || hold) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      _dockMoving = true; clearTimeout(_dockSaveT);
+      var room = dockRoom();
+      dockMoveTo(room, room.now + (e.key === "ArrowUp" ? -16 : 16));
+      _dockSaveT = setTimeout(dockSave, 300);
+    }, true);
+  }
+  // A file dropped on the dock: exactly what the Import drop zone does with it.
+  function dockDrop(fl) {
+    if (UI.card && mpAckBlocks()) return;
+    // A migration report not seen or not acknowledged yet comes first, as it does when Import is opened.
+    if (!_mpRun && (_pendingMp || mpInterruptedHere())) { renderImportHome(); return; }
+    if (fl && fl.length > 1) {
+      ++opGen;
+      renderImportPlan({ error: "Drop one file at a time (a .zip holds a full set)." }, null);
+      return;
+    }
+    handleImportFile(fl && fl[0]);
+  }
+  function buildDock() {
+    var d = el("nav", "rs-launcher rs-dock");
+    // The version and the trust line live here now (the card's header has the tool's name).
+    d.title = "PromptPort v" + PP_VERSION + ". Runs in your browser, nothing is sent anywhere.";
+    d.setAttribute("aria-label", "PromptPort");
+    UI.dock = {};
+    DOCK_TOOLS.forEach(function (T) {
+      var b = el("button", "rs-tab");
+      b.type = "button"; b.id = "rs-tab-" + T[0];
+      b.innerHTML = IC[T[2]].replace("<svg ", '<svg class="rs-tab-ic" ') + IC.ring +
+        '<span class="rs-tab-dot" aria-hidden="true"></span><span class="rs-tip" aria-hidden="true">' + esc(T[1]) + '</span>';
+      b.setAttribute("aria-label", T[1]); b.setAttribute("aria-expanded", "false"); b.title = "";
+      b.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");   // moves the dock (dockDrag)
+      b.addEventListener("click", function (e) { dockActivate(T[0], e.detail === 0); });
+      // Arrow keys (and Home / End) move between the tools, as they did between the tabs.
+      b.addEventListener("keydown", function (e) {
+        var vis = DOCK_TOOLS.map(function (x) { return x[0]; }).filter(function (n) { return UI.dock[n] && !UI.dock[n].hidden; });
+        var i = vis.indexOf(T[0]);
+        var n = { ArrowDown: i + 1, ArrowRight: i + 1, ArrowUp: i - 1, ArrowLeft: i - 1, Home: 0, End: vis.length - 1 }[e.key];
+        if (n == null || !vis.length) return;
+        e.preventDefault();
+        var nb = UI.dock[vis[(n + vis.length) % vis.length]];
+        try { nb.focus(); } catch (x) {}
+      });
+      d.appendChild(b); UI.dock[T[0]] = b;
+    });
+    dockDrag(d);
+    d.addEventListener("focusin", function (e) {
+      var t = e.target && e.target.closest && e.target.closest(".rs-tab");
+      if (t) { UI._dockAt = t.id.replace("rs-tab-", ""); dockSync(); }
+    });
+    // A file dragged over the page: the whole dock turns green ("drop it here").
+    // Dropping it on the dock starts the import, as the drop zone does.
+    var overT = null;
+    function hasFile(e) { try { var ty = e.dataTransfer && e.dataTransfer.types; return !!ty && [].indexOf.call(ty, "Files") !== -1; } catch (x) { return false; } }
+    function fileOver(on) {
+      clearTimeout(overT);
+      if (on) {
+        d.classList.add("rs-fileover");
+        overT = setTimeout(function () { fileOver(false); }, 700);   // dragover repeats while the file is held; it stopped
+      } else d.classList.remove("rs-fileover");
+    }
+    document.addEventListener("dragover", function (e) { if (hasFile(e)) fileOver(true); }, true);
+    document.addEventListener("drop", function () { fileOver(false); }, true);
+    document.addEventListener("dragend", function () { fileOver(false); }, true);
+    d.addEventListener("dragover", function (e) {
+      if (!hasFile(e)) return;
+      e.preventDefault(); try { e.dataTransfer.dropEffect = "copy"; } catch (x) {}
+    });
+    d.addEventListener("drop", function (e) {
+      if (!hasFile(e)) return;
+      e.preventDefault(); e.stopPropagation(); fileOver(false);
+      dockDrop(e.dataTransfer && e.dataTransfer.files);
+    });
+    return d;
   }
 
   // The current card's Resize/Mutation observers: disconnected when the card is
@@ -5133,32 +5349,38 @@
     var o = _shellObs; _shellObs = [];
     o.forEach(function (x) { try { x.disconnect(); } catch (e) {} });
   }
-  // Build the panel shell (header row + tabs) and return its scrollable body.
-  // Header row: lock + "runs in your browser" · author links (after an action
-  // finishes) · close. No product name or logo.
-  function shell(active) {
+  // The card's title: the open tool, or "Magic Port" on the Magic Port import
+  // screens (which live under Import). A screen may set its own with setCardTitle.
+  var CARD_TITLES = { "export": ["Export", "exp"], "import": ["Import", "imp"], find: ["Find", "find"], magic: ["Magic Port", "mp"] };
+  function setCardTitle(kind) {
+    var T = CARD_TITLES[kind] || CARD_TITLES["export"], h = UI.card && UI.card.querySelector(".rs-title");
+    if (!h) return;
+    h.innerHTML = '<span class="rs-title-ic rs-ti-' + kind + '">' + IC[T[1]] + '</span><span class="rs-title-t">' + esc(T[0]) + '</span>';
+    h.setAttribute("data-pp-title", kind);
+    UI.card.setAttribute("aria-label", T[0]);
+  }
+  // Build the card shell and return its scrollable body. Header row: the tool's
+  // icon and name · author links · close. The tools
+  // themselves are the dock's buttons (buildDock): there is no tab strip here.
+  // titleKind (optional): "magic" for the Magic Port screens.
+  function shell(active, titleKind) {
     var root = ensureHost();
     syncZoom();
     var wasOpen = !!(UI.card && UI.card.parentNode);
     var tabChanged = !wasOpen || currentTab !== active;
-    var TAB_ORDER = ["export", "import", "find"];
-    var prevIdx = wasOpen ? TAB_ORDER.indexOf(currentTab) : -1, newIdx = TAB_ORDER.indexOf(active);
     if (currentTab === "find" && active !== "find") clearHighlights();   // leaving Find: take its highlights off the page
     // Remember what had focus so the repaint can put it back (else it drops to <body>).
     var fEl = wasOpen && root.activeElement && UI.card.contains(root.activeElement) ? root.activeElement : null;
-    var fWas = fEl ? (fEl === UI._fbEl && UI._fbWant) || { tag: fEl.tagName, name: focusName(fEl), tab: fEl.classList.contains("rs-tab") } : null;
+    var fWas = fEl ? (fEl === UI._fbEl && UI._fbWant) || { tag: fEl.tagName, name: focusName(fEl) } : null;
     if (wasOpen) UI.card.parentNode.removeChild(UI.card);
     dropShellObservers();   // the old card's observers go with it
-    var card = el("div", "rs-panel " + (wasOpen ? "rs-swap" : "rs-enter") + (wasOpen && tabChanged && prevIdx >= 0 && newIdx >= 0 ? (newIdx > prevIdx ? " rs-dir-r" : " rs-dir-l") : "")); UI.card = card;
-    card.setAttribute("role", "dialog"); card.setAttribute("aria-label", "PromptPort v" + PP_VERSION);
-    if (UI.launcher) UI.launcher.setAttribute("aria-expanded", "true");
+    var card = el("section", "rs-panel " + (tabChanged ? "rs-enter" : "rs-swap")); UI.card = card;   // named in setCardTitle
 
     var top = el("div", "rs-top");
     var head = el("div", "rs-phead");
-    var trust = el("div", "rs-trust");
-    trust.innerHTML = IC.lock + '<span class="rs-trust-t">runs in your browser</span>';
-    trust.title = "Runs in your browser — nothing is sent anywhere";
-    head.appendChild(trust);
+    var title = el("h2", "rs-title");
+    title.id = "rs-title";
+    head.appendChild(title);
 
     var nav = el("nav", "rs-links"); nav.setAttribute("aria-label", "Author links");
     AUTHOR_LINKS.forEach(function (L) {
@@ -5167,50 +5389,12 @@
       a.innerHTML = IC[L.ic];
       nav.appendChild(a);
     });
-    nav.hidden = !_linksOn; UI.links = nav;
     head.appendChild(nav);
 
-    var x = el("button", "rs-x"); x.innerHTML = IC.x; x.title = "Close"; x.setAttribute("aria-label", "Close");
+    var x = el("button", "rs-x"); x.type = "button"; x.innerHTML = IC.x; x.title = "Close"; x.setAttribute("aria-label", "Close");
     x.addEventListener("click", function () { if (!mpAckBlocks()) closePanel(); }); head.appendChild(x);
 
-    var tabs = el("div", "rs-tabs"); tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", "Sections");
-    var TABS = [["export", "Export", openPanel], ["import", "Import", renderImportHome]];
-    if (ppOn("prompt")) TABS.push(["find", "Find", renderFindReplace]);
-    function activate(i, kb, clicked) {
-      if (TABS[i][0] !== currentTab && mpAckBlocks()) return;
-      // Pressing the Find tab while on it keeps the screen (a replace result and its Undo / Save stay).
-      if (TABS[i][0] === "find" && currentTab === "find" && UI.card && UI.card.isConnected) {
-        if (kb) { var fa = UI.card.querySelector(".rs-tab.active"); if (fa) fa.focus(); }
-        return;
-      }
-      // Clicking the Import tab while already on it starts over at the drop zone
-      // (a kept review / Magic Port confirm is shown again when coming back from another tab).
-      if (clicked && TABS[i][0] === "import" && currentTab === "import") { _pendingReview = null; _pendingMpConfirm = null; }
-      UI._kbTab = !!kb;
-      TABS[i][2]();
-      if (kb) setTimeout(function () { var a = UI.card && UI.card.querySelector(".rs-tab.active"); if (a) a.focus(); }, 0);
-      if (kb) setTimeout(function () { UI._kbTab = false; }, 120);
-      else UI._kbTab = false;
-    }
-    TABS.forEach(function (t, i) {
-        var on = t[0] === active;
-        var sliding = on && wasOpen && tabChanged && prevIdx >= 0;
-        var b = el("button", "rs-tab" + (on ? " active" + (sliding ? " rs-slide" : (tabChanged ? " rs-fresh" : "")) : ""), t[1]);
-        if (sliding) b.style.setProperty("--rs-from", (((prevIdx - i) / 0.6) * 100).toFixed(1) + "%");
-        b.id = "rs-tab-" + t[0];
-        b.setAttribute("role", "tab"); b.setAttribute("aria-selected", on ? "true" : "false");
-        b.setAttribute("aria-controls", "rs-tabpanel"); b.tabIndex = on ? 0 : -1;
-        b.addEventListener("click", function (e) { activate(i, e.detail === 0, true); });
-        b.addEventListener("keydown", function (e) {
-          var n = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: TABS.length - 1 }[e.key];
-          if (n == null) return;
-          e.preventDefault();
-          activate((n + TABS.length) % TABS.length, true);
-        });
-        tabs.appendChild(b);
-      });
-
-    top.appendChild(head); top.appendChild(tabs);
+    top.appendChild(head);
     if (ppOrphaned()) {
       // Reloaded / updated extension: this page still runs the old copy.
       var orphan = el("div", "rs-note rs-orphan", PP_ORPHAN_TEXT);
@@ -5218,31 +5402,42 @@
       top.appendChild(orphan);
     }
     var body = el("div", "rs-body"); panel = body;
-    body.id = "rs-tabpanel"; body.setAttribute("role", "tabpanel"); body.setAttribute("aria-labelledby", "rs-tab-" + active);
+    body.id = "rs-tabpanel"; body.setAttribute("role", "region"); body.setAttribute("aria-labelledby", "rs-title");
     var foot = el("div", "rs-foot"); UI.foot = foot;   // sticky actions (hidden when empty)
     card.appendChild(top); card.appendChild(body); card.appendChild(foot);
     // Short windows scroll the whole panel with the footer pinned: keep focused or
-    // scrolled-to items clear of it, and unpin a footer that would fill most of the panel.
+    // scrolled-to items clear of it, and unpin a footer that (with the header) would fill most of the panel.
     try {
       var footRO = new ResizeObserver(function () {
-        var big = foot.offsetHeight > card.clientHeight * 0.7;
+        var big = foot.offsetHeight + top.offsetHeight > card.clientHeight * 0.8;
         card.classList.toggle("rs-foot-free", big);
         card.style.scrollPaddingBottom = big ? "" : foot.offsetHeight + "px";
+        card.style.setProperty("--rs-fh", big ? "0px" : foot.offsetHeight + "px");
+        card.style.setProperty("--pp-ch", card.offsetHeight + "px");
+        // The card can move when its height changes: a toast beside or above it follows.
+        try { var tw = root.querySelector(".rs-toasts"); if (tw && tw.firstChild) placeToasts(tw); } catch (e) {}
       });
       footRO.observe(foot); footRO.observe(card);
       _shellObs.push(footRO);
     } catch (e) {}
     // Fade the body's bottom edge while more content sits below it, so a cut-off line reads as "scroll".
-    function moreHint() { body.classList.toggle("rs-more", body.scrollHeight - body.scrollTop - body.clientHeight > 2); }
+    // In a short window the card is what scrolls (see the max-height:560px rules).
+    function moreHint() {
+      body.classList.toggle("rs-more", body.scrollHeight - body.scrollTop - body.clientHeight > 2);
+      card.classList.toggle("rs-cut", card.scrollHeight - card.scrollTop - card.clientHeight > 2 && getComputedStyle(card).overflowY === "auto");
+    }
     try {
       body.addEventListener("scroll", moreHint, { passive: true }); body.addEventListener("animationend", moreHint);
+      card.addEventListener("scroll", moreHint, { passive: true });
       var moreMO = new MutationObserver(moreHint), moreRO = new ResizeObserver(moreHint);
       _shellObs.push(moreMO, moreRO);
       moreMO.observe(body, { childList: true, subtree: true, characterData: true });
-      moreRO.observe(body);
+      moreRO.observe(body); moreRO.observe(card);
     } catch (e) {}
     root.appendChild(card);
     currentTab = active;
+    setCardTitle(titleKind === "magic" ? "magic" : active);
+    dockSync();
     if (fWas) Promise.resolve().then(function () { restoreFocus(card, fWas); });   // after the caller has filled the body
     return body;
   }
@@ -5253,7 +5448,7 @@
   function focusKeeper() {
     var a = UI.root && UI.root.activeElement, card = UI.card;
     if (!a || !card || !card.contains(a)) return function () {};
-    var was = (a === UI._fbEl && UI._fbWant) || { tag: a.tagName, name: focusName(a), tab: a.classList.contains("rs-tab") }, t0 = Date.now();
+    var was = (a === UI._fbEl && UI._fbWant) || { tag: a.tagName, name: focusName(a) }, t0 = Date.now();
     return function () {
       if (_pageInputAt >= t0 || !UI.card || document.activeElement === UI.host) return;
       if (a !== UI._fbEl && a.isConnected && UI.card.contains(a) && !a.disabled) { try { a.focus({ preventScroll: true }); } catch (e) {} }
@@ -5280,24 +5475,24 @@
     var sel = "button:not([disabled]),a[href],input:not([disabled]),select,textarea,summary,[tabindex]:not([tabindex='-1'])";
     var vis = function (e) { return e.getClientRects().length && !e.closest("[hidden]"); };
     var all = [].slice.call(card.querySelectorAll(sel)).filter(vis);
-    var t = was.tab ? card.querySelector(".rs-tab.active") : null;
-    if (!t) t = all.filter(function (e) { return e.tagName === was.tag && focusName(e) === was.name && was.name; })[0];
+    var t = all.filter(function (e) { return e.tagName === was.tag && focusName(e) === was.name && was.name; })[0];
     if (!t) {
       var body = card.querySelector(".rs-body");
       t = body && body.querySelector(".rs-donehead-t,.rs-callout-h,h1,h2,h3");
       if (t && !vis(t)) t = null;
       if (t && t.tabIndex < 0 && !t.hasAttribute("tabindex")) t.tabIndex = -1;
     }
-    var exact = !!t && !was.tab && focusName(t) === was.name;
-    if (!t) t = all.filter(function (e) { return !e.closest(".rs-top"); })[0] || card.querySelector(".rs-tab.active");
+    var exact = !!t && focusName(t) === was.name;
+    if (!t) t = all.filter(function (e) { return !e.closest(".rs-top"); })[0] || null;
+    if (!t) { t = card.querySelector(".rs-title"); if (t) t.tabIndex = -1; }   // only the header has controls (reading, migrating): its title, never ✕
     try { if (t) t.focus({ preventScroll: true }); } catch (e) {}
     // A stand-in (e.g. the control was disabled mid-read): go back to the real one on the next repaint.
-    UI._fbEl = exact || was.tab ? null : t; UI._fbWant = exact || was.tab ? null : was;
+    UI._fbEl = exact ? null : t; UI._fbWant = exact ? null : was;
   }
 
   function clearBody() {
     var fEl = UI.card && UI.root.activeElement && UI.card.contains(UI.root.activeElement) && (!UI.root.activeElement.closest(".rs-top") || UI.root.activeElement === UI._fbEl) ? UI.root.activeElement : null;
-    if (fEl) { var fWas = (fEl === UI._fbEl && UI._fbWant) || { tag: fEl.tagName, name: focusName(fEl), tab: false }, card = UI.card; Promise.resolve().then(function () { restoreFocus(card, fWas); }); }
+    if (fEl) { var fWas = (fEl === UI._fbEl && UI._fbWant) || { tag: fEl.tagName, name: focusName(fEl) }, card = UI.card; Promise.resolve().then(function () { restoreFocus(card, fWas); }); }
     if (panel) panel.innerHTML = "";
     if (UI.foot) {
       var keep = UI.foot.querySelector(".rs-inline-toast");   // a message still on screen survives a repaint
@@ -5311,31 +5506,33 @@
   function closePanel(returnFocus) {
     var hadFocus = !!(UI.card && UI.root && UI.root.activeElement && UI.card.contains(UI.root.activeElement));
     clearHighlights();   // Find highlights never outlive the panel
-    if (UI.card && _pendingMp && _pendingMp.ack === false && currentTab === "import") toast("The “Not imported” list is kept — open Import to review it.", null, "info");
-    if (UI.card && UI.card.parentNode) FX.fold(UI.card);
+    if (UI.card && _pendingMp && _pendingMp.ack === false && currentTab === "import") toast("The “Not imported” list is kept. Open Import to review it.", null, "info");
+    if (UI.card && UI.card.parentNode) UI.card.remove();
     dropShellObservers();
-    UI.card = null; panel = null; currentTab = null; UI.links = null;
-    if (UI.launcher) UI.launcher.setAttribute("aria-expanded", "false");
-    if ((returnFocus === true || hadFocus) && UI.launcher) { try { UI.launcher.focus(); } catch (e) {} }
-    resetTuckTimer(); // panel closed → begin the idle countdown to tuck away
+    var wasTab = currentTab;
+    UI.card = null; panel = null; currentTab = null;
+    if (wasTab) UI._dockAt = wasTab;
+    dockSync();
+    if (returnFocus === true || (hadFocus && returnFocus !== false)) { try { (dockBtn(wasTab) && !dockBtn(wasTab).hidden ? dockBtn(wasTab) : dockBtn("export")).focus(); } catch (e) {} }
+    try { var twc = UI.root && UI.root.querySelector(".rs-toasts"); if (twc && twc.firstChild) placeToasts(twc); } catch (e) {}
   }
 
-  // Animated count-up for the character totals.
-  function countUp(elm) {
-    var target = +(elm.getAttribute("data-n") || 0);
-    if (reduceMotion()) { elm.textContent = target.toLocaleString(); return; }
-    var start = null, dur = 560;
-    function step(ts) {
-      if (start == null) start = ts;
-      var p = Math.min(1, (ts - start) / dur), e = 1 - Math.pow(1 - p, 3);
-      elm.textContent = Math.round(target * e).toLocaleString();
-      if (p < 1) requestAnimationFrame(step);
-    }
-    requestAnimationFrame(step);
-    // Fallback: rAF is paused in background tabs, so guarantee the final value.
-    setTimeout(function () { elm.textContent = target.toLocaleString(); }, dur + 140);
-  }
-
+  RS_EXTRA.push(`
+/* ===== Toasts (board R-ExportDone): one dark message at a time ===== */
+.rs-toast{align-items:flex-start;font-size:var(--fs-m)}
+.rs-toast>span:not(.rs-undo){flex:1 1 auto}
+/* an error's Dismiss sits beside the text when there is room, else on its own line */
+.rs-toast-err{flex-wrap:wrap}
+.rs-toast.rs-toast-err>span:not(.rs-undo),.rs-foot .rs-inline-toast.rs-toast-err>div{flex:1 1 min(200px,calc(100% - 28px))}
+.rs-toast .rs-tic{width:20px;height:20px;margin-top:-1px}
+.rs-toast .rs-undo{margin:-4px -8px -4px auto;padding:4px 8px;border:0;background:transparent;color:var(--white)}
+@media(hover:hover){.rs-toast .rs-undo:hover{background:rgba(255,255,255,.16)}}
+.rs-toast .rs-undo:focus-visible{outline-color:var(--white)}
+/* the same message inside the card's footer (no room around the card) */
+.rs-foot .rs-inline-toast{margin:0 0 12px!important;font-size:var(--fs-m)}
+.rs-foot .rs-inline-toast:not(.rs-toast-err)>div{flex:1}
+.rs-foot .rs-inline-toast .rs-undo{margin:-4px -6px -4px auto;padding:4px 6px;border:0;background:transparent;color:inherit}
+`);
   // Non-blocking toast, optional Undo callback.
   function toastKind(msg) { return /^(Couldn't|Can't|No |Nothing|Already|Clicked Save)| 0 fields /.test(String(msg)) ? "info" : "ok"; }
   var _toastSeq = 0;   // bumped per toast, so a delayed follow-up can tell it was superseded
@@ -5356,7 +5553,7 @@
     node._sticky = true; node.classList.add("rs-toast-err");
     var x = el("button", "rs-undo rs-toast-x", "Dismiss");
     x.type = "button";
-    x.style.cssText = "border:0;background:none;color:inherit;font:inherit;padding:0 2px";
+    x.style.cssText = "font:inherit;font-weight:600";
     x.addEventListener("click", function () {
       var msg = "";
       try { msg = String(node.textContent || "").replace(/Dismiss$/, "").trim(); } catch (e) {}
@@ -5382,23 +5579,23 @@
     if (sticky) kind = "info";
     kind = kind || toastKind(msg);
     var life = kind === "info" ? 6000 : 3600;   // warnings/errors stay long enough to read
-    try { if (/ZIP downloaded|Backup downloaded/.test(String(msg))) FX.fly(); } catch (e) {}
+    try { if (String(msg) === "Saved.") dockSaved(); } catch (e) {}   // the page confirmed the save: no "not saved" dot
     var root = ensureHost();
     var wrap = root.querySelector(".rs-toasts");
     if (!wrap) { wrap = el("div", "rs-toasts"); wrap.setAttribute("role", "status"); wrap.setAttribute("aria-live", "polite"); root.appendChild(wrap); }
     // One message at a time — a new one replaces the last, so they never stack up over the panel.
     wrap.innerHTML = "";
     [].slice.call(root.querySelectorAll(".rs-inline-toast")).forEach(function (x) { x.remove(); });
-    var room = placeToasts(wrap);
-    if (!room && UI.card && UI.foot) {
-      // Narrow window with the panel open: show it inside the panel's footer instead.
+    // No room around the card: the same message inside the card's footer instead.
+    function inlineToast() {
+      wrap.innerHTML = "";
       var c = callout(kind === "info" ? "warn" : "ok", null, msg);
       c.classList.add("rs-inline-toast"); c.setAttribute("role", "status");
       stickyToast(c, sticky);
       UI.foot.insertBefore(c, UI.foot.firstChild);
       toastTimer(c, life, kind === "info", function () { try { c.remove(); } catch (e) {} });
-      return;
     }
+    if (!placeToasts(wrap) && UI.card && UI.foot) { inlineToast(); return; }
     var t = el("div", "rs-toast" + (kind === "info" ? " rs-toast-info" : ""));
     t.innerHTML = (kind === "info" ? IC.bang : IC.tick).replace('width="24" height="24"', 'class="rs-tic"');
     t.appendChild(el("span", null, msg));
@@ -5409,52 +5606,70 @@
     }
     stickyToast(t, sticky);
     wrap.appendChild(t);
-    // Safety net: if it would still touch the open panel, show it inside the panel instead.
-    try {
-      if (UI.card && UI.foot) {
-        var a = t.getBoundingClientRect(), b = UI.card.getBoundingClientRect();
-        if (!(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom)) {
-          wrap.innerHTML = "";
-          var c2 = callout(kind === "info" ? "warn" : "ok", null, msg);
-          c2.classList.add("rs-inline-toast"); c2.setAttribute("role", "status");
-          stickyToast(c2, sticky);
-          UI.foot.insertBefore(c2, UI.foot.firstChild);
-          toastTimer(c2, life, kind === "info", function () { try { c2.remove(); } catch (e) {} });
-          return;
-        }
-      }
-    } catch (e) {}
+    t._inline = inlineToast;
+    placeToasts(wrap);   // now that its height is known (it may move into the footer)
+    if (!t.isConnected) return;
     toastTimer(t, life, kind === "info", function () {
       t.style.transition = "opacity .3s,transform .3s";
-      t.style.opacity = "0"; t.style.transform = "translateX(20px)";
+      t.style.opacity = "0"; t.style.transform = "translateY(4px)";
       setTimeout(function () { try { t.remove(); } catch (e) {} }, 320);
     });
   }
 
-  // Toasts sit to the LEFT of the launcher pill, bottom-aligned with it, so they
-  // never cover the panel's action buttons. On a very narrow window they fall
-  // back to the top-right corner.
-  // Returns true when there's room beside the launcher (bottom-aligned with it,
-  // below the panel); false means "show it somewhere else".
+  // Toasts are dark. With a card open they sit to its left, level with the dock's
+  // top; with no room there, above it (same width, 12px gap). With no card they
+  // sit beside the dock. Returns false when there is no room at all (a narrow,
+  // short window): the caller then shows the message inside the card's footer.
+  // Called again whenever the dock or the card moves or changes height; a showing
+  // toast that no longer fits goes into the card's footer.
   function placeToasts(wrap) {
+    var t = wrap.firstChild, ok = placeToastsAt(wrap, true) || placeToastsAt(wrap, false);
+    if (!t || !t._inline || !UI.card || !UI.foot) return ok;
+    try {
+      // (measured on the region: the toast itself may still be sliding in)
+      if (ok) {
+        var a = wrap.getBoundingClientRect(), b = UI.card.getBoundingClientRect();
+        ok = a.top >= 4 && (a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+      }
+      if (!ok) t._inline();
+    } catch (e) {}
+    return ok;
+  }
+  function placeToastsAt(wrap, side) {
     try {
       var L = UI.launcher && UI.launcher.getBoundingClientRect();
       var W = window.innerWidth, Hh = window.innerHeight;
-      if (L && L.width && L.left - 22 >= 300) {
-        wrap.style.right = Math.round(W - L.left + 10) + "px";
-        wrap.style.bottom = Math.round(Hh - L.bottom) + "px";
-        wrap.style.top = "auto";
-        // Never wider than the space under the open panel (it shouldn't poke out past its left edge).
-        var cap = Math.min(420, Math.round(L.left - 22)), P = UI.card && UI.card.getBoundingClientRect();
-        if (P && P.width && L.left - 10 - P.left >= 220) cap = Math.min(cap, Math.round(L.left - 10 - P.left));
-        wrap.style.maxWidth = cap + "px";
-        return true;
+      var P = UI.card && UI.card.isConnected ? UI.card.getBoundingClientRect() : null;
+      // An opening card is still sliding in: use where it will rest (offset* ignore the slide).
+      if (P && P.width && !parseFloat(UI.host.style.zoom)) {
+        var c = UI.card;
+        P = { left: c.offsetLeft, top: c.offsetTop, width: c.offsetWidth, right: c.offsetLeft + c.offsetWidth };
       }
-      if (!UI.card && L && L.width) {
-        // Panel closed on a narrow window: just above the launcher.
-        wrap.style.right = "16px"; wrap.style.top = "auto";
-        wrap.style.bottom = Math.round(Hh - L.top + 10) + "px";
-        wrap.style.maxWidth = "calc(100vw - 32px)";
+      wrap.classList.remove("rs-toasts-top");
+      wrap.style.width = "";
+      // beside: the dock's height, but a whole message (and the page's save bar) stays in sight
+      var top = Math.round(Math.max(24, Math.min(Hh - (UI.host.hasAttribute("data-pp-lift") ? 178 : 104), L && L.height ? L.top : P ? P.top : 24))) + "px";
+      if (P && P.width) {
+        if (!side) {
+          if (P.top < 76) return false;   // room for a two-line message above the card
+          wrap.classList.add("rs-toasts-top");
+          wrap.style.right = Math.round(W - P.right) + "px"; wrap.style.top = "auto";
+          wrap.style.bottom = Math.round(Hh - P.top + 12) + "px";
+          wrap.style.width = Math.round(P.width) + "px"; wrap.style.maxWidth = Math.round(P.width) + "px";
+          return true;
+        }
+        if (P.left - 24 >= 220) {   // beside it
+          wrap.style.right = Math.round(W - P.left + 12) + "px"; wrap.style.bottom = "auto";
+          wrap.style.top = top;
+          wrap.style.maxWidth = Math.min(520, Math.round(P.left - 24)) + "px";
+          return true;
+        }
+        return false;
+      }
+      if (L && L.width) {
+        wrap.style.right = Math.round(W - L.left + 12) + "px"; wrap.style.bottom = "auto";
+        wrap.style.top = top;
+        wrap.style.maxWidth = Math.max(160, Math.min(520, Math.round(L.left - 24))) + "px";
         return true;
       }
       return false;
@@ -5466,6 +5681,144 @@
     pickFile(".zip,.md,.markdown,.txt,.csv,.json,application/zip,text/markdown,text/plain,text/csv,application/json", handleImportFile);
   }
 
+  // ---- Import screens: small builders + CSS -------------------------------
+  // The boards' "undo" arrow (IC_D.turn is the "do it again" one).
+  var IM_UNDO = "M5 5v4h4M5.6 9A7.5 7.5 0 1 1 5 14";
+  // Marks this body and footer as an import screen: the CSS below hangs off these
+  // classes. still = the same screen painted again: no entrance this time.
+  function imScope(state, still) {
+    if (panel) panel.classList.add("rs-im", "rs-im-" + state);
+    if (panel && still) panel.classList.add("rs-im-still");
+    if (UI.foot) UI.foot.classList.add("rs-im-foot", "rs-im-foot-" + state);
+  }
+  // The icon of a field, by its key or by its title on this site.
+  function imSecIcon(key, title) {
+    if (!key) siteTargets().forEach(function (t) { if (t.title === title) key = t.key; });
+    var i = ["first-message", "objective", "response-guideline", "conversation-script", "faqs"].indexOf(key);
+    return i >= 0 ? IC.secs[i] : IC.doc;
+  }
+  function imRowDelay(row, i) { row.style.setProperty("--rs-d", Math.min((i || 0) * 30, 240) / 1000 + "s"); }
+  // A button with an icon before its label; the label is the button's last child.
+  function imFace(b, d, move, text) {
+    b.innerHTML = icPath(d, 20, 1.7, 'class="rs-im-mv ' + move + '"');
+    b.appendChild(el("span", "rs-btn-l", text));
+  }
+  // Change the label only; working = the icon keeps moving while it runs.
+  function imLabel(b, text, working) {
+    var s = b.querySelector(".rs-btn-l");
+    if (s) s.textContent = text; else b.textContent = text;
+    b.classList.toggle("rs-im-working", !!working);
+  }
+  // The round mark of the results heading: a tick, or a cross when nothing worked.
+  function imBadge(bad) {
+    return '<svg width="24" height="24" viewBox="0 0 24 24"' + (bad ? ' class="rs-shake"' : '') + ' aria-hidden="true"><circle cx="12" cy="12" r="12" fill="' + (bad ? "#FBEEEC" : "#E1EFEA") + '"/>' +
+      '<path transform="translate(5 5) scale(.5833)" fill="none" stroke="' + (bad ? "#9A362A" : "#0B6B57") + '" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"' +
+      (bad ? '' : ' class="rs-drawp" pathLength="1"') + ' d="' + (bad ? IC_D.cross : IC_D.check) + '"/></svg>';
+  }
+  // A field row without a diff: its icon, the name over one grey line, a mark on the right.
+  // kind: ok | bad | warn | same (unchanged) | skip (nothing for it)
+  function imLine(icon, title, sub, kind, idx) {
+    var row = el("div", "rs-line rs-im-line rs-im-" + kind + (kind === "same" || kind === "skip" ? " skip" : ""));
+    imRowDelay(row, idx);
+    var ic = el("span", "rs-im-ic"); ic.setAttribute("aria-hidden", "true"); ic.innerHTML = icon;
+    row.appendChild(ic);
+    var body = el("div", "rs-line-body");
+    body.appendChild(el("div", "rs-line-label", title));
+    body.appendChild(el("div", "rs-line-sub", sub));
+    row.appendChild(body);
+    var d = el("span", "rs-line-dot " + (kind === "same" ? "skip" : kind)); d.setAttribute("aria-hidden", "true");
+    d.innerHTML = kind === "ok" ? icSvg('<path class="rs-drawp" pathLength="1" d="' + IC_D.check + '"/>', 20, 2)
+      : kind === "bad" ? icPath(IC_D.cross, 20, 2) : kind === "warn" ? IC.warn : kind === "same" ? IC.same : icPath("M7 12h10", 20, 2);
+    row.appendChild(d);
+    return row;
+  }
+  RS_EXTRA.push(`
+/* ---- import: home, reading, field picker, review, results, error ---- */
+/* icons keep moving while their button is working (it is disabled then; the usual loops: see "gentle loops") */
+.rs-im-mv{display:block;flex:none;transform-origin:center}
+.rs-im-working>.rs-im-mv.up{animation:rs-up 1.6s ease-in-out infinite}
+.rs-im-working>.rs-im-mv.turn{animation:rs-turn 1.8s ease-in-out infinite}
+/* the same screen painted again: nothing makes an entrance */
+.rs-im.rs-im-still .rs-line,.rs-im.rs-im-still .rs-diff,.rs-im.rs-im-still .rs-callout{animation:none}
+/* footer: a hairline inside the card's padding, as on the boards */
+.rs-foot.rs-im-foot{padding-top:7px}
+.rs-foot.rs-im-foot-home:not(:empty)::before,.rs-foot.rs-im-foot-review:not(:empty)::before,.rs-foot.rs-im-foot-res:not(:empty)::before{content:"";display:block;margin:0 0 12px;border-top:1px solid var(--line)}
+.rs-foot.rs-im-foot-home,.rs-foot.rs-im-foot-review,.rs-foot.rs-im-foot-res{border-top:0;padding-top:8px}
+.rs-im-foot>.rs-callout{margin:0 0 12px}
+.rs-panel .rs-callout.rs-im-quiet{display:block;margin:0;padding:0;border:0;border-radius:0;background:none;color:var(--grey);animation:none}
+.rs-callout.rs-im-quiet>svg{display:none}
+.rs-callout.rs-im-quiet b{color:var(--ink)}
+.rs-im-foot .rs-im-quiet+.rs-row,.rs-im-quiet+.rs-row.rs-im-acts{margin-top:16px}
+/* two buttons of a footer: 44px, one line, the icon before the label; the longer label gets more of the row */
+.rs-row.rs-im-pair>.rs-btn{flex:1 1 0;gap:6px;padding:0 8px}
+/* the backup pair: the same 44px line; its longer labels need all of the row */
+.rs-im-foot>.rs-det+.rs-im-acts{margin-top:4px}
+.rs-row.rs-im-acts>.rs-btn{flex:1 1 auto;gap:6px;padding:0 2px;border:0;background:var(--tint);color:var(--green)}
+.rs-row.rs-im-acts>.rs-btn:disabled,.rs-row.rs-im-acts>.rs-btn[aria-disabled="true"]{background:var(--off);color:var(--grey)}
+@media(hover:hover){.rs-row.rs-im-acts>.rs-btn:not(:disabled):not([aria-disabled="true"]):hover{background:var(--tint-h);transform:translateY(-1px);box-shadow:var(--sh-lift)}}
+/* home */
+.rs-im-dz{position:relative}
+.rs-im-dz>*{pointer-events:none}
+.rs-im-dz>.rs-im-flow{display:none;position:absolute;left:-1.5px;top:-1.5px;width:calc(100% + 3px);height:calc(100% + 3px);overflow:visible}
+.rs-im-dz.over>.rs-im-flow{display:block}
+.rs-im-flow>rect{x:.75px;y:.75px;width:calc(100% - 1.5px);height:calc(100% - 1.5px);rx:10px;fill:none;stroke:var(--green);stroke-width:1.5;stroke-dasharray:3 5;animation:rs-march .5s linear infinite}
+.rs-im-sample>.rs-muted{flex:1 1 100%;margin:0 0 8px 8px}
+/* field picker */
+.rs-im .rs-choices{display:flex;flex-direction:column;gap:0;min-width:0;margin:8px -8px 0}
+.rs-im .rs-choice{gap:10px;min-height:36px;padding:4px 8px;border:0;background:transparent;font-size:var(--fs-m);line-height:20px}
+@media(hover:hover){.rs-im .rs-choice:hover{background:var(--quiet)}}
+.rs-im .rs-choice:has(input:checked){background:var(--tint)}
+/* review: the file line stays in sight while the rows scroll */
+.rs-im-file{position:sticky;top:0;z-index:1;display:flex;align-items:flex-start;gap:8px;margin:0 0 12px;padding:0 0 12px;border-bottom:1px solid var(--line);background:var(--white);box-shadow:8px -4px 0 var(--white),-8px -4px 0 var(--white);color:var(--grey)}
+.rs-im-review{scroll-padding-top:64px}
+.rs-im-file>svg{flex:none;display:block;margin-top:-1px}
+.rs-im-file-t{flex:1;min-width:0}
+.rs-im-file-n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-s);line-height:18px;font-weight:600;color:var(--ink)}
+/* review: one row per field */
+.rs-im .rs-diff{padding:0;animation:rs-rise .36s var(--rs-out) both;animation-delay:var(--rs-d,0s)}
+.rs-im .rs-diff-h{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:0;align-items:center;align-content:center;min-height:52px;box-sizing:border-box;padding:6px 0}
+.rs-im .rs-diff-dot{grid-column:1;grid-row:1/span 2;height:22px;color:var(--ink)}
+.rs-im .rs-diff-dot svg,.rs-im-ic svg{display:block}
+.rs-im .rs-diff-name{grid-column:2;grid-row:1;margin-left:10px;line-height:20px;color:var(--ink)}
+.rs-im .rs-diff-n{grid-column:2;grid-row:2;display:block;margin:0 0 0 10px;overflow-wrap:anywhere}
+.rs-im .rs-minus{margin-left:8px}
+.rs-im-side{grid-column:3;grid-row:1/span 2;margin-left:10px;font-size:var(--fs-s);line-height:18px;color:var(--grey);text-transform:capitalize;white-space:nowrap}
+.rs-im-sep{display:none}
+.rs-im .rs-view-changes{grid-column:3;grid-row:1/span 2;min-height:36px;margin:0 -8px 0 0;padding:0 8px 0 0;gap:3px;white-space:nowrap}
+.rs-im .rs-view-changes:focus-visible{outline-offset:-2px}
+.rs-im .rs-view-changes>svg{flex:none;transition:transform .16s}
+.rs-im .rs-view-changes[aria-expanded="true"]>svg{transform:rotate(180deg)}
+.rs-im .rs-diff-note{margin:-4px 0 8px 32px}
+.rs-im .rs-diff-pre{margin:0 0 12px;background:none;max-height:none;overflow:hidden;white-space:normal}
+.rs-im .rs-dl-add,.rs-im .rs-dl-del{display:flex;gap:8px;min-height:32px;box-sizing:border-box}
+.rs-im-sign{flex:none;width:10px;font-weight:600}
+.rs-im-ltxt{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.rs-im .rs-dl-more{background:var(--page)}
+/* rows without a diff */
+.rs-line.rs-im-line{min-height:52px;padding:6px 0}
+.rs-im-ic{flex:none;width:22px;height:22px;color:var(--ink)}
+.rs-im-line .rs-line-label{line-height:20px}
+.rs-line.rs-im-line .rs-line-label{color:var(--ink)}
+.rs-im-line.rs-im-bad .rs-line-sub{color:var(--del-fg)}
+.rs-im-line.rs-im-warn .rs-line-sub{color:var(--warn-fg)}
+.rs-im-line>.rs-line-dot{border-radius:0;background:none}
+.rs-im-line>.rs-line-dot svg{display:block}
+.rs-im-line>.rs-line-dot.warn{color:var(--amber)}
+/* results heading */
+.rs-im .rs-donehead{display:grid;grid-template-columns:24px minmax(0,1fr);gap:0 10px;margin:0 0 12px}
+.rs-im .rs-donehead>div{display:contents}
+.rs-im .rs-donehead-s{grid-column:1/-1;margin-top:8px}
+.rs-im .rs-donehead-s.rs-im-unsaved{display:flex;align-items:flex-start;gap:8px;margin-top:12px;padding:10px 12px;border-radius:var(--r-ctl);background:var(--warn-bg);color:var(--warn-fg)}
+.rs-im-unsaved>svg{flex:none;display:block;margin-top:-1px;animation:none}
+/* narrow windows: the card is under 320px wide */
+@media (max-width:379px){.rs-im .rs-diff-h{grid-template-columns:22px minmax(0,1fr)}
+  .rs-im .rs-view-changes,.rs-im-side{grid-column:2;grid-row:3;justify-self:start;margin-left:10px}
+  .rs-im .rs-view-changes{margin:0 0 0 6px}
+  .rs-im-file{position:static}}
+@media (max-height:560px){.rs-im-file{position:static}}
+@media (forced-colors:active){.rs-im-unsaved{border:1px solid CanvasText}.rs-row.rs-im-acts>.rs-btn{border:1px solid CanvasText}.rs-im .rs-choice{border:1px solid Canvas}.rs-im .rs-choice:has(input:checked){border-color:Highlight}}
+`);
+
   // Import tab home: ONE affordance — a click-or-drop zone for .zip or .md.
   function renderImportHome() {
     ++opGen; // supersede any in-flight Export collect so it can't re-render over this tab
@@ -5474,16 +5827,16 @@
     var cut = mpInterruptedHere();
     if (cut) { _mpCut = null; mpRunClear(); renderMagicPortResults(mpInterruptedOut(cut)); return; }
     if (_pendingResults) { var pr = _pendingResults; _pendingResults = null; renderImportResults(pr.results, pr.opts); return; }
-    if (_pendingMpConfirm) { renderMagicPortConfirm(_pendingMpConfirm.config, _pendingMpConfirm.buf); return; }
+    if (_pendingMpConfirm) { renderMagicPortConfirm(_pendingMpConfirm.config, _pendingMpConfirm.buf, _pendingMpConfirm.name, _pendingMpConfirm.ticks); return; }
     if (_pendingReview) { var rv = _pendingReview; renderImportPlan(rv.plan, rv.curMap, rv.src, rv.ropts, rv); return; }
     var body = shell("import");
-    var dz = el("button", "rs-dropzone");
+    imScope("home");
+    var dz = ppJob(el("button", "rs-dropzone rs-im-dz"));
     dz.type = "button";
     // Only the file types of the tools that are on (toolbar switches).
     var kinds = ppOn("prompt") ? ".zip or .md" : ".zip";
     dz.setAttribute("aria-label", "Choose a " + kinds + " file to import");
-    dz.innerHTML = IC.tray + '<span class="rs-dz-title">Drop a ' + kinds + ' here</span>' +
-      '<span class="rs-dz-sub">or click to choose a file</span>';
+    dz.innerHTML = '<svg class="rs-im-flow" aria-hidden="true"><rect/></svg>' + IC.tray + '<span class="rs-dz-title">Drop a ' + kinds + ' here</span>';
     dz.addEventListener("click", openAnyImportPicker);
     dz.addEventListener("dragover", function (e) { e.preventDefault(); dz.classList.add("over"); });
     dz.addEventListener("dragleave", function () { dz.classList.remove("over"); });
@@ -5491,38 +5844,32 @@
       e.preventDefault(); dz.classList.remove("over");
       var fl = e.dataTransfer && e.dataTransfer.files;
       if (fl && fl.length > 1) {
-        ++opGen; setLinks(false);
+        ++opGen;
         renderImportPlan({ error: "Drop one file at a time (a .zip holds a full set)." }, null);
         return;
       }
       handleImportFile(fl && fl[0]);
     });
     body.appendChild(dz);
-    var pills = el("div", "rs-pills");
-    var pillList = [];
-    if (ppOn("prompt")) pillList.push("5-bucket ZIP", "2-bucket ZIP", "single .md");
-    if (ppOn("magic") && window.MagicPort) pillList.push("Magic Port ZIP");
-    if (ppOn("keys") && !isPoc()) pillList.push("keys file");
-    pillList.forEach(function (t) { pills.appendChild(el("span", "rs-pill", t)); });
-    if (pillList.length) body.appendChild(pills);
     // Was "What happens to my file?" — re-purposed (Raj, 2026-12-02): downloads
     // the post-call analysis keys sample (Excel, 1 example row, type dropdown).
-    var sampleRow = el("div", "rs-foot-meta");
+    var sampleRow = el("div", "rs-foot-meta rs-im-sample");
     var sampleBtn = el("button", "rs-textbtn", "Download Sample");
     sampleBtn.type = "button";
+    sampleBtn.insertAdjacentHTML("afterbegin", icPath(IC_D.table, 20, 1.7, 'class="rs-im-mv idle"'));
     sampleBtn.title = "Download a sample post-call analysis keys file (Excel)";
     sampleBtn.addEventListener("click", akDownloadSample);
     sampleRow.appendChild(sampleBtn);
     // POC: keys are imported with the Output fields buttons, not here — say where the sample goes.
     if (isPoc()) {
-      sampleBtn.title = "Download a sample post-call analysis keys file (Excel) — import it with Import keys under Output fields";
-      sampleRow.appendChild(el("span", "rs-muted", " — keys sample, for Import keys under Output fields"));
+      sampleBtn.title = "Download a sample post-call analysis keys file (Excel). Import it with Import keys under Output fields";
+      sampleRow.appendChild(el("span", "rs-muted", "Keys sample, for Import keys under Output fields"));
     }
     if (ppOn("keys")) body.appendChild(sampleRow);   // the keys sample: only with Post Call Analysis on
     // The last import can still be undone after leaving its results screen.
     if (_lastBackup && !_lastBackup.undone && _lastBackup.importedKeys && _lastBackup.importedKeys.length && backupIsHere(_lastBackup)) {
-      appendBackupActions(footer(), "Last import " + friendlyTime(_lastBackup.when).replace(/^at /, "at ") +
-        " can still be undone — " + backupWhat() + " as they were just before it.");
+      var lastAt = "Last import " + friendlyTime(_lastBackup.when) + " can still be undone";
+      appendBackupActions(footer(), lastAt + ".", ppDetails("Details", ["Backup: " + backupWhat() + " as they were just before it."]));
     }
   }
 
@@ -5537,10 +5884,47 @@
     c.appendChild(t);
     return c;
   }
+  // The closed "Details" row (as on board R-BotConfirm): what the screen itself no longer
+  // shows stays one press away. title: the row's text ("Details" when empty); nodes: elements
+  // or plain strings (one paragraph each), empty ones skipped. Always returns an element;
+  // with nothing to tell it is hidden.
+  function ppDetails(title, nodes) {
+    var d = document.createElement("details"); d.className = "rs-det";
+    var s = document.createElement("summary");
+    s.appendChild(el("span", null, title || "Details"));
+    s.insertAdjacentHTML("beforeend", IC.down);
+    d.appendChild(s);
+    var box = el("div", "rs-det-in");
+    [].concat(nodes || []).forEach(function (n) { if (n) box.appendChild(typeof n === "string" ? el("p", null, n) : n); });
+    d.appendChild(box);
+    d.hidden = !box.firstChild;
+    // Opened at the bottom of a card that scrolls: bring the text into view.
+    d.addEventListener("toggle", function () {
+      if (!d.open || !UI.card || !UI.foot || !panel || !panel.contains(d)) return;
+      var sc = panel.scrollHeight > panel.clientHeight + 1 ? panel : UI.card;
+      var over = box.getBoundingClientRect().bottom - UI.foot.getBoundingClientRect().top;
+      var room = d.getBoundingClientRect().top - sc.getBoundingClientRect().top - 8;
+      if (over > 0 && room > 0) sc.scrollTop += Math.min(over + 4, room);
+    });
+    return d;
+  }
+  RS_EXTRA.push(`
+/* the closed Details row: ppDetails() */
+.rs-det{margin:8px -10px 0;font-size:var(--fs-s);line-height:18px;color:var(--ink)}
+.rs-det>summary{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:36px;box-sizing:border-box;padding:8px 10px;border-radius:var(--r-ctl);font-weight:600;cursor:pointer;list-style:none}
+.rs-det>summary::-webkit-details-marker{display:none}
+.rs-det>summary>svg{flex:none;display:block;width:20px;height:20px;transition:transform .16s}
+.rs-det[open]>summary>svg{transform:rotate(180deg)}
+@media(hover:hover){.rs-det>summary:hover{background:var(--quiet)}}
+.rs-det>summary:focus-visible{outline:2px solid var(--green);outline-offset:-2px}
+.rs-det-in{padding:4px 10px 8px;overflow-wrap:anywhere}
+.rs-det-in>p{margin:0;color:var(--grey)}
+.rs-det-in>*+p{margin-top:8px}
+`);
 
   // Route a dropped/picked file by extension, reusing the existing pipelines.
   var MAX_IMPORT_BYTES = 20 * 1024 * 1024;
-  var WRONG_FILE_TYPE = "That isn't a .zip, .md, .csv or .json file — choose a PromptPort export, a Markdown file, or a post-call analysis keys file.";
+  var WRONG_FILE_TYPE = "That isn't a .zip, .md, .csv or .json file. Choose a PromptPort export, a Markdown file, or a post-call analysis keys file.";
   // What the user sees when reading a file failed. Our own readers throw plain,
   // complete sentences ("The zip looks damaged …") — those are shown; anything
   // else (a script error) stays in the console and gets a friendly line.
@@ -5549,7 +5933,7 @@
     var m = err && err.message ? String(err.message) : "";
     var own = err && err.constructor === Error && /^(This|The|Not a)\b/.test(m) && /\.$/.test(m) &&
       !/Cannot read|is not a function|is not defined|undefined|\[object /.test(m);
-    return own ? m : "Couldn't read that file — choose a PromptPort export (.zip) or a Markdown (.md) file.";
+    return own ? m : "Couldn't read that file. Choose a PromptPort export (.zip) or a Markdown (.md) file.";
   }
   // Text that is really a binary file (image, PDF, Office document) read as text.
   function looksBinary(txt) {
@@ -5575,19 +5959,19 @@
   }
   // The "another job holds the page" toast (import, export, Replace).
   var BUSY_MSG = "Wait for the current task to finish.";
-  function handleImportFile(file) {
+  function handleImportFile(file, at) {
     if (!file) return;
-    if (_akBusy) { toast("A post-call analysis keys task is running — wait for it to finish.", null, "info"); return; }
-    if (_mpRun) { toast("A Magic Port migration is running — wait for it to finish before importing another file.", null, "info"); return; }
+    at = at || ppHere();   // the bot the file was chosen on, before any wait
+    if (_akBusy) { toast("A post-call analysis keys task is running. Wait for it to finish.", null, "info"); return; }
+    if (_mpRun) { toast("A Magic Port migration is running. Wait for it to finish before importing another file.", null, "info"); return; }
     // Reading the file and the current fields drives the page: one task at a time.
-    if (typeof ppLock === "function" && !ppLock("import")) { toast(BUSY_MSG, null, "info"); return; }
+    if (typeof ppLock === "function" && !ppLock("import", true)) { toast(BUSY_MSG, null, "info"); return; }
     var locked = true, unlock = function () { if (locked && typeof ppUnlock === "function") ppUnlock("import"); locked = false; };
     _pendingReview = null; _pendingMpConfirm = null;
     ++opGen;
-    setLinks(false);   // a new activity started
     if (file.size > MAX_IMPORT_BYTES) {
       unlock();
-      renderImportPlan({ error: "“" + file.name + "” is " + (Math.ceil(file.size / 1048576 * 10) / 10).toFixed(1) + " MB — too large to import (the limit is 20 MB). Prompt files are usually well under 1 MB." }, null);
+      renderImportPlan({ error: "“" + file.name + "” is " + (Math.ceil(file.size / 1048576 * 10) / 10).toFixed(1) + " MB, too large to import (the limit is 20 MB). Prompt files are usually well under 1 MB." }, null);
       return;
     }
     var name = (file.name || "").toLowerCase();
@@ -5603,16 +5987,16 @@
       var isCsv = /\.csv$/.test(name);
       (isCsv ? akReadCsvFile(file) : akReadTextFile(file)).then(function (ak) {
         unlock();
-        if (ak.notKeys) { renderImportPlan({ error: isCsv ? AK_CSV_NOT_KEYS : "That .json isn't a post-call analysis keys file — use the .json or .zip from Export keys." }, null); return; }
+        if (ak.notKeys) { renderImportPlan({ error: isCsv ? AK_CSV_NOT_KEYS : "That .json isn't a post-call analysis keys file. Use the .json or .zip from Export keys." }, null); return; }
         if (ak.error) { renderImportPlan({ error: ak.error }, null); return; }
         if (!ak.keys.length) { renderImportPlan({ error: "The file lists no post-call analysis keys." }, null); return; }
-        akRunImport(ak);
+        akRunImport(ak, at);
       }).catch(function () { unlock(); renderImportPlan({ error: "Couldn't read the file." }, null); });
       return;
     }
     if (!/\.(zip|md|markdown|txt)$/.test(name)) {
       unlock();
-      renderImportPlan({ error: isPoc() ? "That isn't a .zip or .md file — choose a PromptPort export or a Markdown file." : WRONG_FILE_TYPE }, null);
+      renderImportPlan({ error: isPoc() ? "That isn't a .zip or .md file. Choose a PromptPort export or a Markdown file." : WRONG_FILE_TYPE }, null);
       return;
     }
     if (/\.zip$/.test(name)) {
@@ -5626,7 +6010,7 @@
           if (ak) {
             unlock();
             if (!ak.keys.length) { renderImportPlan({ error: "The file lists no post-call analysis keys." }, null); return true; }
-            akRunImport(ak);
+            akRunImport(ak, at);
             return true;
           }
           return false;
@@ -5641,20 +6025,22 @@
           // its PROMPT files only, through the normal review (diff, Confirm, Undo).
           if (mp && window.MagicPort.hostPlatform() !== window.MagicPort.DASH2 && ppOn("prompt")) {
             return readZipSource(buf).then(function (src) {
+              if (src && !src.error) src.fileName = file.name;
               if (src && !src.error) src.notes = (src.notes || []).concat([MP_PROMPT_ONLY_NOTE]);
-              return beginImport(src);
+              return beginImport(src, at);
             }).then(unlock, function (e) { unlock(); throw e; });
           }
           if (mp && !ppOn("magic")) { unlock(); renderImportPlan({ error: ppOffText("Magic Port") }, null); return; }
-          if (mp) { unlock(); renderMagicPortConfirm(mp.config, buf); return; }
+          if (mp) { unlock(); renderMagicPortConfirm(mp.config, buf, file.name); return; }
           // otherwise the existing prompt-only import
           if (!ppOn("prompt")) { unlock(); renderImportPlan({ error: ppOffText("Main Prompt") }, null); return; }
           return readZipSource(buf).then(function (src) {
+            if (src && !src.error) src.fileName = file.name;
             // A Magic Port ZIP where Magic Port isn't available (the POC page):
             // only its prompt is imported — say so, as on Ringg.
             if (src && !src.error && (src.unmatched || []).some(function (n) { return /(^|[\/\\])magicport\.json$/i.test(String(n)); }))
               src.notes = (src.notes || []).concat([MP_PROMPT_ONLY_NOTE]);
-            return beginImport(src);
+            return beginImport(src, at);
           }).then(unlock, function (e) { unlock(); throw e; });
         });
         });
@@ -5678,10 +6064,12 @@
           if (isPoc()) { renderImportPlan({ error: "On this page, post-call analysis keys are imported with Import keys under Post-call analysis → Output fields." }, null); return; }
           if (!ppOn("keys")) { renderImportPlan({ error: ppOffText("Post Call Analysis") }, null); return; }
           if (akT.error || !akT.keys || !akT.keys.length) { renderImportPlan({ error: akT.error || "The file lists no post-call analysis keys." }, null); return; }
-          akRunImport(akT); return;
+          akRunImport(akT, at); return;
         }
         if (!ppOn("prompt")) { unlock(); renderImportPlan({ error: ppOffText("Main Prompt") }, null); return; }
-        return Promise.resolve(beginImport(sourceFromMd(txt, file.name))).then(unlock, unlock);
+        var srcMd = sourceFromMd(txt, file.name);
+        if (srcMd && !srcMd.error) srcMd.fileName = file.name;
+        return Promise.resolve(beginImport(srcMd, at)).then(unlock, unlock);
       }).catch(function () { unlock(); renderImportPlan({ error: "Couldn't read the file." }, null); });
     }
   }
@@ -5715,9 +6103,9 @@
     if (!mpConfigShapeOk(config)) return { error: MP_DAMAGED };
     return { config: config, names: names };
   }
-  var MP_DAMAGED = "This Magic Port file is damaged — export it again.";
-  var MP_PROMPT_ONLY_NOTE = "This is a Magic Port file. On this page only its prompt is imported — variables, analysis, tools and webhooks are not changed.";
-  var MP_AMBIGUOUS = "This file has more than one magicport.json — re-export it with Magic Port.";
+  var MP_DAMAGED = "This Magic Port file is damaged. Export it again.";
+  var MP_PROMPT_ONLY_NOTE = "This is a Magic Port file. On this page only its prompt is imported: variables, analysis, tools and webhooks are not changed.";
+  var MP_AMBIGUOUS = "This file has more than one magicport.json. Re-export it with Magic Port.";
   // magicport.json must have the shapes the confirm screen and the engine read:
   // objects where objects go, lists where lists go, a text bot name. (A missing
   // or null field is fine — it just means "nothing of that kind".)
@@ -5741,18 +6129,131 @@
     return true;
   }
 
+  // ---- Magic Port screens (What to migrate, running, results): look + icons ----
+  RS_EXTRA.push(`
+.rs-mp-ic{display:flex;flex:none;color:var(--ink)}
+.rs-mp-ic svg,.rs-mp-go svg{transform-origin:center}
+.rs-wtm .rs-box input:checked+.rs-cb::after,.rs-mp-consent .rs-mp-consent-cb:checked::after{left:5.5px;top:2.5px;width:4px;height:7px;border-width:0 2px 2px 0}
+/* What to migrate: heading + Select all, then one 36px row per part */
+.rs-wtm{margin:0}
+.rs-wtm .rs-wtm-head{position:sticky;top:0;z-index:1;min-height:36px;margin:0;padding:0;border:0;background:var(--white)}
+@media (max-height:560px){.rs-wtm .rs-wtm-head{position:static}}
+.rs-wtm .rs-wtm-head .rs-flabel{line-height:22px}
+.rs-wtm .rs-box{gap:10px;min-height:36px;box-sizing:border-box;margin:0 -10px;padding:5px 10px;border-radius:var(--r-ctl);line-height:20px;scroll-margin-top:40px;transition:background-color .15s}
+@media(hover:hover){.rs-wtm .rs-box:hover{background:var(--quiet)}}
+.rs-wtm .rs-box:has(input:focus-visible){outline:2px solid var(--green);outline-offset:-2px}
+.rs-wtm .rs-box input:focus-visible+.rs-cb{outline:none}
+.rs-wtm .rs-wtm-all{flex:none;gap:10px;margin:0 -8px 0 0;padding:0 8px;font-size:var(--fs-s);line-height:18px;color:var(--grey)}
+.rs-wtm .rs-wtm-list{flex-wrap:nowrap;margin:4px 0 0}
+.rs-wtm-list>.rs-box,.rs-wtm-ph>.rs-box{animation:rs-rise .36s var(--rs-out) both}
+.rs-wtm-list>:nth-child(2),.rs-wtm-ph>:nth-child(2){animation-delay:.03s}
+.rs-wtm-list>:nth-child(3),.rs-wtm-ph>:nth-child(3){animation-delay:.06s}
+.rs-wtm-list>:nth-child(4){animation-delay:.09s}
+.rs-wtm-list>:nth-child(5){animation-delay:.12s}
+.rs-wtm-list>:nth-child(6){animation-delay:.15s}
+.rs-wtm-list>:nth-child(7){animation-delay:.18s}
+.rs-wtm-list>:nth-child(n+8){animation-delay:.21s}
+.rs-wtm .rs-wtm-ph{display:block;padding:0}
+.rs-wtm .rs-wtm-ph .rs-box{padding-left:38px;font-size:var(--fs-m)}
+/* the count sits at the right; when it can't fit beside the name it drops under it */
+.rs-wtm-tx{flex:1;min-width:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:0 10px}
+.rs-wtm-n{flex:1 0 auto;max-width:100%;overflow-wrap:anywhere}
+.rs-wtm .rs-box-sub{flex:0 1 auto;min-width:0;margin:0;padding:0;text-align:left;line-height:18px;overflow-wrap:anywhere}
+.rs-mp-details .rs-wtm-why{margin:0 0 8px}
+.rs-mp-details .rs-wtm-why:empty{display:none}
+.rs-wtm-why .rs-line{min-height:0}
+/* Details: a plain row that opens in place */
+.rs-mp-details .rs-mp-keys-d>summary:focus-visible{outline-offset:-2px}
+.rs-mp-details>.rs-det-in>.rs-callout{margin:8px 0;animation:none}
+.rs-mp-details .rs-line{align-items:flex-start;gap:8px;animation:none}
+.rs-mp-details>.rs-det-in>.rs-line{min-height:0}
+.rs-mp-details .rs-line-label{font-size:var(--fs-s);line-height:18px;padding-top:1px}
+.rs-mp-details .rs-mp-addr>.rs-line{margin-bottom:8px;border-radius:var(--r-ctl)}
+/* the tick that unlocks Migrate / Close: a plain checkbox row */
+.rs-callout.rs-mp-consent{gap:10px;min-height:36px;box-sizing:border-box;margin:0 -10px;padding:6.5px 8.5px;border:1.5px solid transparent;background:transparent;font-size:var(--fs-m);line-height:20px;animation:none}
+.rs-callout.rs-mp-consent:has(input:checked),.rs-callout.rs-mp-consent.rs-mp-consent-off:has(input){background:transparent}
+.rs-callout.rs-mp-consent.rs-mp-consent-off{color:var(--grey)}
+@media(hover:hover){.rs-callout.rs-mp-consent:not(.rs-mp-consent-off):has(input):hover{background:var(--quiet)}}
+.rs-mp-consent .rs-mp-consent-cb:checked{animation:rs-popin .45s var(--rs-spring)}
+.rs-mp-consent .rs-mp-consent-text{flex:1;min-width:0;overflow-wrap:anywhere}
+.rs-foot .rs-mp-consent-foot{margin:0 -10px}
+.rs-mp-consent-foot .rs-mp-consent-text b{font-weight:normal}
+.rs-mp-consent-foot+.rs-row{margin-top:16px}
+.rs-callout.rs-mp-consent.rs-mp-ack{align-items:flex-start;font-size:var(--fs-s);line-height:18px}
+.rs-mp-ack .rs-mp-consent-cb{margin-top:-1px}
+.rs-row>.rs-btn.rs-mp-go{flex:1 1 0}
+.rs-row.rs-mp-close{margin-top:8px}
+/* the footer's hairline is drawn inside the card's margins, under a pinned tick */
+.rs-panel>.rs-foot:has(>.rs-mp-rule){padding-top:7px;border-top-color:transparent}
+.rs-foot>.rs-mp-rule{height:1px;margin:0 0 12px;background:var(--line)}
+.rs-foot>.rs-mp-ack+.rs-mp-rule{margin-top:12px}
+/* running: this bot <- the file */
+.rs-mp-scene{display:flex;flex-direction:column;align-items:center;gap:8px;padding-top:4px}
+.rs-mp-scene svg{flex:none;transform-origin:center}
+.rs-mp-dst{display:flex;align-items:center;gap:8px;height:44px;box-sizing:border-box;padding:0 16px 0 12px;border:1px solid var(--green);border-radius:26px;color:var(--green);font-weight:600;line-height:18px;white-space:nowrap}
+.rs-mp-arrow{color:var(--green)}
+.rs-mp-src{display:flex;align-items:center;gap:8px;max-width:100%;box-sizing:border-box;padding:8px 14px 8px 10px;border:1px solid var(--ctl);border-radius:var(--r-ctl);font-size:var(--fs-s);line-height:18px}
+.rs-mp-src-n{min-width:0;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.rs-mp-dst svg,.rs-mp-src svg{animation:rs-idle 1.8s ease-in-out .25s infinite}
+.rs-mp-src svg{animation-delay:.5s}
+.rs-mp-flow{stroke-dasharray:3 5;animation:rs-march .5s linear infinite}
+.rs-note.rs-mp-status{display:block;margin:12px 0 0;padding-bottom:4px;text-align:center;text-wrap:balance;font-size:var(--fs-m);line-height:20px;color:var(--ink)}
+.rs-mp-status svg{display:inline-block;vertical-align:-5px;margin-right:8px;transform-origin:center}
+.rs-note.rs-mp-status.rs-mp-paused{display:flex;align-items:flex-start;padding:10px 12px;border-radius:var(--r-ctl);background:var(--warn-bg);color:var(--warn-fg);text-align:left;text-wrap:wrap;font-size:var(--fs-s);line-height:18px}
+.rs-mp-paused.rs-mp-status svg{display:block;margin:-1px 0 0;color:var(--warn-fg)}
+.rs-body:has(>.rs-mp-paused) .rs-mp-scene *{animation-play-state:paused}
+.rs-body:has(>.rs-mp-paused) .rs-mp-dst{border-color:var(--ctl);color:var(--grey)}
+.rs-body:has(>.rs-mp-paused) .rs-mp-arrow{color:var(--field)}
+/* results: [section icon] name [mark] count */
+.rs-donehead.rs-mp-head{align-items:flex-start;margin-bottom:12px}
+.rs-mp-head>svg{margin-top:-1px}
+.rs-mp-more .rs-callout{margin:0;animation:none}
+.rs-mp-more+.rs-note{margin-top:4px}
+.rs-mp-res .rs-line-body{flex:1 0 auto;max-width:60%}
+.rs-mp-res .rs-line-label{line-height:20px}
+.rs-mp-res .rs-line-meta{flex:0 1 auto;min-width:0;max-width:none;text-wrap:balance}
+.rs-mp-res .rs-line-dot{margin-left:auto}
+.rs-mp-res .rs-line-dot.ok,.rs-mp-res .rs-line-dot.bad,.rs-mp-res .rs-line-dot.warn{background:none}
+.rs-mp-res .rs-line-dot.warn{color:var(--amber)}
+/* narrow windows: a short status keeps its line, the name wraps instead */
+@media (max-width:419px){.rs-line.rs-mp-res{gap:6px}.rs-mp-res .rs-line-body{flex:0 1 auto;max-width:none}.rs-mp-res .rs-line-meta{flex:none;max-width:55%}}
+@media (forced-colors:active){
+  .rs-mp-dst,.rs-mp-src,.rs-note.rs-mp-status.rs-mp-paused{border:1px solid CanvasText}
+  .rs-foot>.rs-mp-rule{background:CanvasText}
+  .rs-callout.rs-mp-consent,.rs-panel>.rs-foot:has(>.rs-mp-rule){border-color:Canvas}
+}
+`);
+  // The parts of a bot, by section key (the same keys in "What to migrate" and in
+  // the results), drawn like the other icons. An unknown key gets a plain dot.
+  var MP_SEC_D = {
+    prompt: IC_D.doc,
+    variables: "M9 5c-2 0-2.5 1-2.5 2.5v2c0 1-.5 2-1.5 2.5 1 .5 1.5 1.5 1.5 2.5v2c0 1.5.5 2.5 2.5 2.5M15 5c2 0 2.5 1 2.5 2.5v2c0 1 .5 2 1.5 2.5-1 .5-1.5 1.5-1.5 2.5v2c0 1.5-.5 2.5-2.5 2.5",
+    languageVoice: "M12 4.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15zM4.5 12h15M12 4.5c2.2 2 3.2 4.6 3.2 7.5s-1 5.5-3.2 7.5c-2.2-2-3.2-4.6-3.2-7.5s1-5.5 3.2-7.5z",
+    analysis: "M5 19h14M8 16v-4M12 16V8M16 16v-6",
+    tools: "M5 8h8M17 8h2M5 16h2M11 16h8M15 6v4M9 14v4",
+    events: "M10 14l4-4M9 11l-1.5 1.5a3 3 0 0 0 4 4L13 15M15 13l1.5-1.5a3 3 0 0 0-4-4L11 9",
+    llmStt: "M8 8h8v8H8zM10 4.5V8M14 4.5V8M10 16v3.5M14 16v3.5M4.5 10H8M4.5 14H8M16 10h3.5M16 14h3.5",
+    callConfig: "M7 4.5h3l1.5 4-2 1.5a9 9 0 0 0 4.5 4.5l1.5-2 4 1.5v3c0 1-1 2-2 2C10.5 19 5 13.5 5 6.5c0-1 1-2 2-2z",
+    "final-save": IC_D.save, commit: IC_D.save
+  };
+  function mpSecIcon(key, size) {
+    var svg = key === "run" ? icSvg(IC_SPARK, size) : icPath(MP_SEC_D.hasOwnProperty(key) ? MP_SEC_D[key] : "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z", size);
+    return '<span class="rs-mp-ic" aria-hidden="true">' + svg + '</span>';
+  }
+  function mpRule() { var h = el("div", "rs-mp-rule"); h.setAttribute("aria-hidden", "true"); return h; }
+
   // Analysis keys with their source type and the type they will be created as on
   // this dashboard. Types matter (a Number key written as String breaks reporting),
   // so the mapping is shown BEFORE migrating, and any key whose type cannot be
   // matched exactly is called out in a warning that cannot be collapsed away.
   function mpKeyTypeTable(keys, exact) {
     var wrap = el("div", "rs-mp-keys");
-    var cap = function (t) { t = String(t == null ? "" : t).trim(); return t ? t.charAt(0).toUpperCase() + t.slice(1) : "String"; };
+    var cap = function (t) { t = mpShow(t).trim(); return t ? t.charAt(0).toUpperCase() + t.slice(1) : "String"; };
     // exact: the keys come from another 2-field bot, already in this
     // dashboard's types — they are created exactly as they are.
     var rows = keys.map(function (k) {
-      if (exact) return { name: k.name || k.key, from: cap(k.type), to: cap(k.type), flagged: false, why: "" };
-      var m = window.MagicPort.mapKeyTypeDash5ToDash2(k.type); return { name: k.name, from: cap(k.type), to: m.type, flagged: m.flagged, why: m.why }; });
+      if (exact) return { name: mpShow(k.name || k.key), from: cap(k.type), to: cap(k.type), flagged: false, why: "" };
+      var m = window.MagicPort.mapKeyTypeDash5ToDash2(k.type); return { name: mpShow(k.name), from: cap(k.type), to: m.type, flagged: m.flagged, why: mpShow(m.why) }; });
     var flagged = rows.filter(function (r) { return r.flagged; });
     var tally = {}; rows.forEach(function (r) { tally[r.to] = (tally[r.to] || 0) + 1; });
     if (flagged.length) {
@@ -5762,7 +6263,7 @@
     var det = document.createElement("details"); det.className = "rs-mp-keys-d";
     if (flagged.length || rows.length <= 8) det.open = true;
     var sum = document.createElement("summary");
-    sum.textContent = "Analysis keys & types (" + rows.length + ") — " + Object.keys(tally).map(function (t) { return tally[t] + " " + t; }).join(" · ");
+    sum.textContent = "Analysis keys & types (" + rows.length + "): " + Object.keys(tally).map(function (t) { return tally[t] + " " + t; }).join(" · ");
     det.appendChild(sum);
     var tb = el("div", "rs-mp-keys-t");
     rows.forEach(function (r) {
@@ -5813,32 +6314,27 @@
   }
   // proceedFn may return false: the action did not start (the button works again).
   function mpWireConsentGate(consentEl, checkbox, btn, proceedFn) {
-    var wasOn = false, ticked = false;   // ticked: the box was ticked by the user
+    var ticked = false;   // the box was ticked by the user
     function sync() {
       var on = checkbox.checked && ticked;
-      if (on && !wasOn) {
-        try { var cr = checkbox.getBoundingClientRect(); FX.burst(cr.left + cr.width / 2, cr.top + cr.height / 2, "#22c55e", 12); } catch (e) {}
-        setTimeout(function () { FX.wake(btn); }, 120);
-      }
-      wasOn = on;
       btn.setAttribute("aria-disabled", on ? "false" : "true");
     }
     function wiggle(node) {
       try {
-        node.animate(
+        if (!reduceMotion()) node.animate(
           [{ transform: "translateX(0)" }, { transform: "translateX(-7px)" }, { transform: "translateX(7px)" },
            { transform: "translateX(-5px)" }, { transform: "translateX(5px)" }, { transform: "translateX(0)" }],
           { duration: 420, easing: "ease-in-out" });
-        var ob = node.style.borderColor; node.style.borderColor = "#dc2626";
+        var ob = node.style.borderColor; node.style.borderColor = "var(--red)";
         setTimeout(function () { node.style.borderColor = ob || ""; }, 500);
       } catch (e) {}
-      try { node.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) {}
+      try { node.scrollIntoView({ block: "center", behavior: reduceMotion() ? "auto" : "smooth" }); } catch (e) {}
     }
     var userTick = ppUserTick(consentEl);
     checkbox.addEventListener("change", function (e) { ticked = checkbox.checked && userTick(e); sync(); }); sync();
     var fired = false;   // a double/triple click must never start the action twice
     btn.addEventListener("click", function (e) {
-      if (!(checkbox.checked && ticked)) { wiggle(consentEl); try { checkbox.focus(); } catch (x) {} return; }
+      if (!(checkbox.checked && ticked)) { wiggle(consentEl); try { checkbox.focus({ preventScroll: true }); } catch (x) {} return; }
       if (!ppTrusted(e)) return;
       if (fired) return;
       fired = true;
@@ -5877,7 +6373,7 @@
   function ppOrphaned() {
     try { return !(chrome && chrome.runtime && chrome.runtime.id); } catch (e) { return true; }
   }
-  var PP_ORPHAN_TEXT = "PromptPort was updated — reload this page.";
+  var PP_ORPHAN_TEXT = "PromptPort was updated. Reload this page.";
   function mpIsProductionHost(hostname) {
     var H = mpDash2Hosts(), h = String(hostname || "").toLowerCase();
     return H.prod.some(function (p) { p = p.toLowerCase(); return h === p || h.slice(-(p.length + 1)) === "." + p; });
@@ -5960,6 +6456,13 @@
     catch (e) { return /[­؀-؅؜۝܏᠎​-‏‪-‮⁠-⁤⁦-⁯﻿￹-￻]/g; }
   })();
   function mpShow(s) { return String(s == null ? "" : s).replace(MP_CF_RE, ""); }
+  // The same for every text in a run's report (names in it come from the file too).
+  function mpShowAll(v) {
+    if (typeof v === "string") return mpShow(v);
+    if (Array.isArray(v)) return v.map(mpShowAll);
+    if (!v || typeof v !== "object") return v;
+    var o = {}; Object.keys(v).forEach(function (k) { o[k] = mpShowAll(v[k]); }); return o;
+  }
   // Why an address deserves a close look ([] = nothing found). Checks the address
   // as written and as the browser would read it (numeric IPv4 forms, IDN hosts).
   function mpUrlRisks(u) {
@@ -5999,7 +6502,7 @@
     var m = /^[a-z][a-z0-9+.\-]*:\/\/([^\/?#]*)/i.exec(s);
     return MP_TPL_RE.test(m ? m[1] : (/^[^\/?#]*/.exec(s) || [""])[0]);
   }
-  function mpUrlInfo(u) { return mpUrlTemplated(u) ? "address set by a variable — check it after migrating" : ""; }
+  function mpUrlInfo(u) { return mpUrlTemplated(u) ? "address set by a variable: check it after migrating" : ""; }
   var MP_PHASE_LABEL = { pre_call: "pre-call", on_call: "on-call", post_call: "post-call" };
   // One list (tools or webhooks): flagged rows always visible, the rest in a
   // collapsible box. rows = [{ label, url, sub, risks }].
@@ -6047,7 +6550,7 @@
         });
         rows.push({
           label: mpShow([MP_PHASE_LABEL[p] || p, parts.name ? String(parts.name) : "(unnamed)", String(parts.method || "POST").toUpperCase()].join(" · ")),
-          url: mpShow(url), sub: keys.length ? "Keys — " + keys.join(" · ") : "", risks: mpUrlRisks(url), info: mpUrlInfo(url)
+          url: mpShow(url), sub: keys.length ? "Keys: " + keys.join(" · ") : "", risks: mpUrlRisks(url), info: mpUrlInfo(url)
         });
       });
     });
@@ -6074,19 +6577,25 @@
       return {
         label: mpShow("Webhook " + (i + 1) + (e.name ? " · " + e.name : "") + (e.method && String(e.method).toUpperCase() !== "POST" ? " · " + String(e.method).toUpperCase() : "")),
         url: swapped ? mpShow(e.url) + " → " + mpShow(to) : mpShow(e.url),
-        sub: (dupOf ? "Same address as webhook " + dupOf + " — added once. " : "") + (swapped ? "Set to the Rezolv voicebot webhook. " : "") + "Events — " + (evs.join(", ") || "(none)"),
+        sub: (dupOf ? "Same address as webhook " + dupOf + ", added once. " : "") + (swapped ? "Set to the Rezolv voicebot webhook. " : "") + "Events: " + (evs.join(", ") || "(none)"),
         risks: mpUrlRisks(to), info: mpUrlInfo(to)
       };
     });
   }
   // "What to migrate": a switch per part the file has, a "Select all" on top, and
-  // Tools split into Pre-call / On-call / Post-call. Returns
-  // { el, skip(), skipPhases(), anyOn() }. Defaults: all on except the tool phases.
+  // Tools split into Pre-call / On-call / Post-call, Post-call analysis into
+  // Prompt / Keys (only the halves the file has). Returns { el, why, whyN(),
+  // onPaint, skip(), skipPhases(), skipParts(), anyOn() }; why = the live
+  // warnings, shown in the Details row. Defaults: all on except the tool phases;
+  // ticks = what api.ticks() gave before this screen was drawn again.
   var MP_PHASES = [["pre_call", "Pre-call"], ["on_call", "On-call"], ["post_call", "Post-call"]];
-  function mpWhatToMigrate(d, toolN, srcDash2) {
+  function mpWhatToMigrate(d, toolN, srcDash2, ticks) {
     var MP = window.MagicPort || {};
     var lv = d.languageVoice || {}, ca = d.customAnalysis || {};
     var nVars = (d.variables || []).filter(function (v) { return !(v && String(v.name || "").trim().toLowerCase() === "mobile_number"); }).length;
+    // The first half is the prompt with its model; a model alone has a row too.
+    var hasAnP = mpHasAnalysisPrompt(ca), m0 = ca.model;
+    var hasAnM = !hasAnP && !!(m0 && (m0.provider || m0.name || m0.model));
     var nKeys = (ca.keys || []).length, nHooks = (d.events || []).length, nFiles = (d.promptFiles || []).length;
     var hasLv = Object.keys(lv).some(function (k) { return lv[k] != null && lv[k] !== ""; });
     var hasLlm = !!(d.llmStt && (d.llmStt.llm || d.llmStt.stt));
@@ -6102,61 +6611,71 @@
       { key: "prompt", label: "Prompt", sub: mpCount(nFiles, "file"), show: nFiles > 0, on: true },
       { key: "variables", label: "Variables", sub: String(nVars), show: nVars > 0, on: true },
       { key: "languageVoice", label: srcDash2 ? "Language and voice" : "Language", sub: langSub, show: hasLv, on: true },
-      { key: "analysis", label: "Post-call analysis", sub: [nKeys ? mpCount(nKeys, "key") : "", ca.prompt ? "prompt" : ""].filter(Boolean).join(" + "), show: nKeys > 0 || !!ca.prompt, on: true },
+      { key: "analysis", label: "Post-call analysis", sub: " ", show: nKeys > 0 || hasAnP || hasAnM, on: true, parent: true },
       { key: "tools", label: "Tools", sub: "", show: toolN > 0, on: false, parent: true },
       { key: "events", label: "Webhooks", sub: String(nHooks), show: nHooks > 0, on: true },
       { key: "llmStt", label: "LLM and STT", sub: "", show: hasLlm, on: true },
       { key: "callConfig", label: "Call settings", sub: "", show: hasCc, on: true }
     ];
-    var wrap = el("div", "rs-field");
+    var wrap = el("div", "rs-field rs-wtm");
     wrap.setAttribute("data-pp-wtm", "1");
     // heading line: "What to migrate" on the left, "Select all" on the right
     var head = el("div", "rs-wtm-head");
     head.appendChild(el("div", "rs-flabel", "What to migrate"));
     wrap.appendChild(head);
     var box = el("div", "rs-opts rs-wtm-list");
-    var sw = {}, ph = {}, toolsSw = null, toolsSub = null;
-    // a v3 checkbox row: [box] Label ........ count
-    function row(label, sub, indent, into) {
+    var sw = {}, ph = {}, toolsSw = null, toolsSub = null, an = {}, anSw = null, anSub = null;
+    // a checkbox row: [box] [icon] Label ........ count
+    function row(label, sub, into, icon) {
       var w = el("label", "rs-box");
       var input = document.createElement("input"); input.type = "checkbox";
       var cb = el("span", "rs-cb"); cb.setAttribute("aria-hidden", "true");
-      w.appendChild(input); w.appendChild(cb); w.appendChild(el("span", null, label));
-      if (indent) w.style.paddingLeft = "28px";
+      w.appendChild(input); w.appendChild(cb);
+      if (icon) w.insertAdjacentHTML("beforeend", mpSecIcon(icon, into ? 20 : 22));
+      var tx = el("span", "rs-wtm-tx"); w.appendChild(tx);
+      tx.appendChild(el("span", "rs-wtm-n", label));
       var c = { wrap: w, input: input };
-      if (sub) { c.sub = el("span", "rs-box-sub", sub); w.appendChild(c.sub); }
+      if (sub) { c.sub = el("span", "rs-box-sub", mpShow(sub)); tx.appendChild(c.sub); }
       (into || box).appendChild(w);
       return c;
     }
-    var all = row("Select all", "", false, head);
+    var all = row("Select all", "", head);
     all.input.setAttribute("data-pp-wtm-all", "1");
     all.wrap.classList.add("rs-wtm-all");
     rows.forEach(function (r) {
       if (!r.show) return;
       if (r.parent) {
-        var t = row(r.label, " ", false);
-        toolsSw = t.input; toolsSub = t.sub;
-        t.input.setAttribute("data-pp-wtm-key", "tools");
-        // the phases sit side by side on one indented line; a phase with no
-        // tools in the file is left out (nothing to choose)
+        var isTools = r.key === "tools", kids = isTools ? ph : an;
+        var t = row(r.label, " ", null, r.key);
+        if (isTools) { toolsSw = t.input; toolsSub = t.sub; } else { anSw = t.input; anSub = t.sub; }
+        t.input.setAttribute("data-pp-wtm-key", r.key);
+        // the phases / halves are indented rows under it; one the file has
+        // nothing for is left out (nothing to choose)
         var phRow = el("div", "rs-wtm-ph");
+        phRow.setAttribute("role", "group"); phRow.setAttribute("aria-label", r.label);
         box.appendChild(phRow);
-        MP_PHASES.forEach(function (p) {
-          var n = phN[p[0]];
-          if (!n) return;
-          var c2 = row(p[1] + " (" + n + ")", "", false, phRow);
-          c2.input.setAttribute("data-pp-wtm-phase", p[0]);
-          c2.input.checked = false;
-          ph[p[0]] = c2.input;
+        var kid = function (key, attr, c2) {
+          c2.input.setAttribute(attr, key);
+          c2.input.checked = r.on;
+          kids[key] = c2.input;
           c2.input.addEventListener("change", paint);
+          return c2;
+        };
+        if (isTools) MP_PHASES.forEach(function (p) {
+          if (phN[p[0]]) kid(p[0], "data-pp-wtm-phase", row(p[1], String(phN[p[0]]), phRow, "tools"));
         });
+        else {
+          if (hasAnP) kid("prompt", "data-pp-wtm-part", row("Prompt", "", phRow, "prompt")).wrap.title = "The analysis prompt" + (ca.model ? " and its model" : "");
+          if (hasAnM) kid("prompt", "data-pp-wtm-part", row("Model", "", phRow, "llmStt")).wrap.title = "The analysis model";
+          if (nKeys) kid("keys", "data-pp-wtm-part", row("Keys", String(nKeys), phRow, "analysis"));
+        }
         t.input.addEventListener("change", function () {
-          Object.keys(ph).forEach(function (k) { ph[k].checked = toolsSw.checked; });
+          Object.keys(kids).forEach(function (k) { kids[k].checked = t.input.checked; });
           paint();
         });
         return;
       }
-      var c = row(r.label, r.sub, false);
+      var c = row(r.label, r.sub, null, r.key);
       c.input.checked = r.on;
       c.input.setAttribute("data-pp-wtm-key", r.key);
       sw[r.key] = c.input;
@@ -6165,12 +6684,12 @@
     all.input.addEventListener("change", function () {
       Object.keys(sw).forEach(function (k) { sw[k].checked = all.input.checked; });
       Object.keys(ph).forEach(function (k) { ph[k].checked = all.input.checked; });
+      Object.keys(an).forEach(function (k) { an[k].checked = all.input.checked; });
       paint();
     });
     wrap.appendChild(box);
     var why = el("div", "rs-wtm-why");
-    why.setAttribute("aria-live", "polite");
-    wrap.appendChild(why);
+    var api = { el: wrap, why: why, whyN: function () { return why.children.length; }, onPaint: null };
     function on(k) { return k === "tools" ? Object.keys(ph).some(function (p) { return ph[p].checked; }) : !!(sw[k] && sw[k].checked); }
     function has(k) { return k === "tools" ? Object.keys(ph).length > 0 : !!sw[k]; }
     function allTools() { return Object.keys(ph).length > 0 && Object.keys(ph).every(function (p) { return ph[p].checked; }); }
@@ -6183,7 +6702,13 @@
         var chosen = Object.keys(ph).reduce(function (n, p) { return n + (ph[p].checked ? phN[p] : 0); }, 0);
         if (toolsSub) toolsSub.textContent = chosen + " of " + toolN;
       }
-      var every = Object.keys(sw).every(function (k) { return sw[k].checked; }) && (!Object.keys(ph).length || allTools());
+      // Post-call analysis follows its two halves, its text too
+      if (anSw) {
+        anSw.checked = Object.keys(an).every(function (k) { return an[k].checked; });
+        anSw.indeterminate = !anSw.checked && anyAn();
+        anSub.textContent = [an.keys && an.keys.checked ? mpCount(nKeys, "key") : "", an.prompt && an.prompt.checked ? (hasAnM ? "model" : "prompt") : ""].filter(Boolean).join(" + ");
+      }
+      var every = Object.keys(sw).every(function (k) { return sw[k].checked; }) && (!anSw || anSw.checked) && (!Object.keys(ph).length || allTools());
       all.input.checked = every;
       all.input.indeterminate = !every && anyOn();
       why.textContent = "";
@@ -6195,23 +6720,42 @@
       if (has("prompt") && on("prompt") && has("variables") && !on("variables"))
         msgs.push("Variables off: the prompt's references to variables show as not defined until they're added.");
       if (has("prompt") && !on("prompt"))
-        msgs.push("Prompt off: if this bot's main prompt is empty, the dashboard won't save the other parts — migrate the prompt too.");
-      if (!anyOn()) msgs.push("Nothing is selected — switch on at least one part to migrate.");
+        msgs.push("Prompt off: if this bot's main prompt is empty, the dashboard won't save the other parts. Migrate the prompt too.");
+      if (!anyOn()) msgs.push("Nothing is selected. Switch on at least one part to migrate.");
       msgs.forEach(function (m) { why.appendChild(lineRow("!", null, m)); });
+      if (api.onPaint) api.onPaint();
     }
-    function anyOn() { return Object.keys(sw).some(on) || on("tools"); }
-    paint();
-    return {
-      el: wrap,
-      skip: function () {
-        var o = {};
-        Object.keys(sw).forEach(function (k) { if (!sw[k].checked) o[k] = true; });
-        if (has("tools") && !on("tools")) o.tools = true;
-        return o;
-      },
-      skipPhases: function () { var o = {}; Object.keys(ph).forEach(function (k) { if (!ph[k].checked) o[k] = true; }); return o; },
-      anyOn: anyOn
+    function anyAn() { return Object.keys(an).some(function (k) { return an[k].checked; }); }
+    function anyOn() { return Object.keys(sw).some(on) || on("tools") || anyAn(); }
+    var kinds = { sw: sw, ph: ph, an: an };
+    api.ticks = function () {
+      var o = {};
+      Object.keys(kinds).forEach(function (g) { Object.keys(kinds[g]).forEach(function (k) { o[g + "." + k] = kinds[g][k].checked; }); });
+      return o;
     };
+    if (ticks) Object.keys(kinds).forEach(function (g) { Object.keys(kinds[g]).forEach(function (k) { if ((g + "." + k) in ticks) kinds[g][k].checked = ticks[g + "." + k]; }); });
+    paint();
+    api.skip = function () {
+      var o = {};
+      Object.keys(sw).forEach(function (k) { if (!sw[k].checked) o[k] = true; });
+      if (has("tools") && !on("tools")) o.tools = true;
+      if (anSw && !anyAn()) o.analysis = true;
+      return o;
+    };
+    api.skipPhases = function () { var o = {}; Object.keys(ph).forEach(function (k) { if (!ph[k].checked) o[k] = true; }); return o; };
+    // One half of a section left out: { analysis: { prompt|keys: true } } (both off = skip()).
+    api.skipParts = function () {
+      var o = {};
+      if (anyAn()) Object.keys(an).forEach(function (k) { if (!an[k].checked) { o.analysis = o.analysis || {}; o.analysis[k] = true; } });
+      return o;
+    };
+    api.anyOn = anyOn;
+    return api;
+  }
+  // Does the file have an analysis prompt? One of only blanks counts as none.
+  function mpHasAnalysisPrompt(ca) {
+    var MP = window.MagicPort || {};
+    return !!(ca && ca.prompt) && !(typeof MP.blankPrompt === "function" && MP.blankPrompt(ca.prompt));
   }
 
   // Secrets the exporter left out: config.secretsRemoved and/or placeholder values.
@@ -6241,12 +6785,12 @@
     if (!notes.length) return null;
     var box = el("div");
     notes.forEach(function (n) { box.appendChild(el("div", "rs-co-line", "• " + n)); });
-    return callout("info", "Before you migrate — " + mpCount(notes.length, "note"), box);
+    return callout("info", "Before you migrate: " + mpCount(notes.length, "note"), box);
   }
   // Summary + one-click "Migrate" confirmation before writing anything.
-  function renderMagicPortConfirm(config, arrayBuffer) {
+  function renderMagicPortConfirm(config, arrayBuffer, fileName, ticks) {
     ++opGen;
-    _pendingMpConfirm = { config: config, buf: arrayBuffer }; _pendingReview = null;   // kept if the panel is closed (never the consent tick)
+    var pend = _pendingMpConfirm = { config: config, buf: arrayBuffer, name: fileName, ticks: ticks }; _pendingReview = null;   // kept if the panel is closed (never the consent tick)
     freshPanel("Magic Port — import");
     var d = config.data || {};
     var src = config.source || {};
@@ -6263,7 +6807,7 @@
     var preNotes = mpPreviewNotes(config, dest);
     var toolCount = 0; ["pre_call", "on_call", "post_call"].forEach(function (p) { toolCount += ((d.tools || {})[p] || []).length; });
     var ca0 = d.customAnalysis || {}, lv0 = d.languageVoice || {};
-    var hasAny = (d.variables || []).length || (ca0.keys || []).length || ca0.prompt || (d.events || []).length || toolCount ||
+    var hasAny = (d.variables || []).length || (ca0.keys || []).length || mpHasAnalysisPrompt(ca0) || (d.events || []).length || toolCount ||
       (d.promptFiles || []).length || Object.keys(lv0).some(function (k) { return lv0[k] != null && lv0[k] !== ""; }) ||
       (d.llmStt && (d.llmStt.llm || d.llmStt.stt)) || (d.callConfig && Object.keys(d.callConfig).length);
     if (!hasAny) {
@@ -6296,7 +6840,7 @@
       var testUrls = mpTestEnvUrls(d);
       if (testUrls.length) {
         var tw = callout("warn", testUrls.length + " test-environment address" + (testUrls.length > 1 ? "es" : "") + " going to production",
-          "These will be written as-is on this production bot — " + testUrls.map(mpShow).join("; ") + ". Change them after migrating if they should point to production.");
+          "These will be written as-is on this production bot: " + testUrls.map(mpShow).join("; ") + ". Change them after migrating if they should point to production.");
         tw.classList.add("rs-mp-envwarn");
         panel.appendChild(tw);
       }
@@ -6341,15 +6885,15 @@
       var rmList = el("div");
       rmList.appendChild(document.createTextNode("Re-enter them on the destination after migrating."));
       removed.items.forEach(function (it) { rmList.appendChild(el("div", "rs-co-line", "• " + it)); });
-      panel.appendChild(callout("warn", "Secrets were left out of this file — " + mpCount(removed.n, "item"), rmList));
+      panel.appendChild(callout("warn", "Secrets were left out of this file: " + mpCount(removed.n, "item"), rmList));
     }
-    function line(txt) { panel.appendChild(lineRow("•", null, txt)); }
+    function line(txt) { panel.appendChild(lineRow("•", null, mpShow(txt))); }
     var toolN = 0; ["pre_call", "on_call", "post_call"].forEach(function (p) { toolN += ((d.tools || {})[p] || []).length; });
     // ---- What to migrate (v5.2.0, Raj 2026-12-07) ---------------------------
     // Right after the warnings, so the choices come first; one switch per part
     // the file has (its counts replace the old summary lines); all on except
     // Tools. A part switched off is not run at all (nothing written, nothing cleared).
-    var wtm = mpWhatToMigrate(d, toolN, srcDash2);
+    var wtm = mpWhatToMigrate(d, toolN, srcDash2, ticks);
     panel.appendChild(wtm.el);
     // The details behind the switches: every address, and the key types.
     if (hookRows.length) panel.appendChild(mpAddressList("Webhooks", hookRows));
@@ -6359,12 +6903,12 @@
     // Sections only a 2-field source carries.
     var pm = function (o, f) { return o ? [o.provider, o[f || "model"]].map(function (x) { return String(x || "").trim(); }).filter(Boolean).join(" · ") : ""; };
     if (d.llmStt && (d.llmStt.llm || d.llmStt.stt)) {
-      line("LLM and STT — LLM: " + (pm(d.llmStt.llm) || "(not named)") + "; STT: " + (pm(d.llmStt.stt) || "(not named)"));
+      line("LLM: " + (pm(d.llmStt.llm) || "(not named)") + "; STT: " + (pm(d.llmStt.stt) || "(not named)"));
     }
     var lv = d.languageVoice || {};
     if (lv.voice || lv.speed != null) {
       line("Voice: " + (lv.voice ? ([lv.voice.name, lv.voice.provider, lv.voice.model].filter(Boolean).join(" · ") || "(not named)") : "(unchanged)") +
-        (lv.speed != null ? " — speed " + lv.speed : ""));
+        (lv.speed != null ? ", speed " + lv.speed : ""));
     }
     if (d.callConfig && typeof d.callConfig === "object") {
       var ccN = Object.keys(d.callConfig).length;
@@ -6393,21 +6937,15 @@
     (function () {
       var keep = function (n) { return n === wtm.el || (n.classList && n.classList.contains("rs-mp-samebot")); };
       var moved = [].slice.call(panel.children).filter(function (n) { return !keep(n); });
-      if (!moved.length) return;
-      var det = document.createElement("details");
-      det.className = "rs-mp-keys-d rs-mp-details";
-      det.style.marginTop = "12px";
       var nWarn = moved.reduce(function (n, x) {
         return n + (x.getAttribute && x.getAttribute("data-pp-kind") ? 1 : 0) + (x.querySelectorAll ? x.querySelectorAll("[data-pp-kind]").length : 0);
       }, 0);
-      var sum = document.createElement("summary");
-      sum.textContent = "Details" + (nWarn ? " · " + mpCount(nWarn, "warning") : "");
+      var det = ppDetails("Details", [wtm.why].concat(moved));
+      det.classList.add("rs-mp-details");
+      var sum = det.querySelector("summary"), sumT = sum.firstChild;
+      // the warnings about the ticks above change with them: counted live
+      (wtm.onPaint = function () { pend.ticks = wtm.ticks(); var n = nWarn + wtm.whyN(); sumT.textContent = "Details" + (n ? " · " + mpCount(n, "warning") : ""); det.hidden = !n && !moved.length; })();
       sum.title = "Source, warnings, notes, every address and the key types";
-      det.appendChild(sum);
-      var inner = el("div");
-      inner.style.padding = "4px 12px 12px";
-      moved.forEach(function (n) { inner.appendChild(n); });
-      det.appendChild(inner);
       panel.insertBefore(wtm.el, panel.firstChild);
       var sb = panel.querySelector(".rs-mp-samebot");
       if (sb) panel.insertBefore(sb, wtm.el);
@@ -6420,15 +6958,17 @@
     c.wrap.classList.add("rs-mp-consent-foot");
 
     var foot = footer();
+    foot.appendChild(mpRule());
     foot.appendChild(c.wrap);
     var row = el("div", "rs-row");
-    var go = el("button", "rs-btn rs-btn-primary", "Migrate");
-    var cancel = el("button", "rs-btn rs-btn-ghost", "Cancel");
+    var go = ppJob(el("button", "rs-btn rs-btn-primary rs-mp-go", "Migrate"));
+    var cancel = el("button", "rs-btn rs-btn-ghost rs-mp-go", "Cancel");
+    go.insertAdjacentHTML("afterbegin", icSvg(IC_SPARK, 20)); cancel.insertAdjacentHTML("afterbegin", IC.cross);
     if (sameBot) {
       // Locked outright — the consent tick does not unlock it.
       go.disabled = true;
-      go.setAttribute("aria-disabled", "true");   // styled by .rs-btn[aria-disabled] (hatch + dashed steel)
-      go.title = "This is the same bot the file came from — open a different bot to migrate onto.";
+      go.setAttribute("aria-disabled", "true");   // styled by .rs-btn[aria-disabled] (the grey "off" fill)
+      go.title = "This is the same bot the file came from. Open a different bot to migrate onto.";
       c.checkbox.disabled = true;
       c.wrap.classList.add("rs-mp-consent-off");
       var lbl = c.wrap.querySelector(".rs-mp-consent-text"); if (lbl) lbl.style.cursor = "not-allowed";
@@ -6437,23 +6977,23 @@
       // may have moved to another bot (or onto the source bot) since.
       var botNow = pageBotId();
       if (botNow !== confirmBot || (src.botId && botNow && String(src.botId).toLowerCase() === botNow)) {
-        toast(botNow !== confirmBot ? "You moved to another bot — check the details again before migrating." :
-          "This is the same bot the file came from — open a different bot to migrate onto.", null, "info");
-        renderMagicPortConfirm(config, arrayBuffer);
+        toast(botNow !== confirmBot ? "You moved to another bot. Check the details again before migrating." :
+          "This is the same bot the file came from. Open a different bot to migrate onto.", null, "info");
+        renderMagicPortConfirm(config, arrayBuffer, fileName, wtm.ticks());
         return false;
       }
       if (_mpRun || ppBusy()) { toast(ppBusyText(), null, "info"); return false; }
       if (mpXtabHeld(pageBotId())) { toast(MP_XTAB_TEXT, null, "info"); return false; }
-      go.setAttribute("aria-disabled", "true");   // styled by .rs-btn[aria-disabled] (hatch + dashed steel)
-      // A failure outside the run's own guards still ends on a report, never a spinner.
       var skipNow = wtm.skip();
-      if (!wtm.anyOn()) { toast("Nothing is selected under What to migrate — switch on at least one part.", null, "info"); return false; }
-      runMagicPortImport(config, arrayBuffer, { skip: skipNow, skipPhases: wtm.skipPhases() }).catch(function (e) {
+      if (!wtm.anyOn()) { toast("Nothing is selected under What to migrate. Switch on at least one part.", null, "info"); return false; }
+      go.setAttribute("aria-disabled", "true");   // styled by .rs-btn[aria-disabled] (the grey "off" fill)
+      // A failure outside the run's own guards still ends on a report, never a spinner.
+      runMagicPortImport(config, arrayBuffer, { skip: skipNow, skipPhases: wtm.skipPhases(), skipParts: wtm.skipParts(), fileName: fileName }).catch(function (e) {
         try { console.debug("[PromptPort] Magic Port run failed:", e); } catch (e2) {}
         var stopped = { ok: false, results: [{ section: "run", ok: false, reason: MP_STOPPED }], notes: [], warnings: [] };
         try {
           if (UI.card && currentTab === "import") renderMagicPortResults(stopped);
-          else { _pendingMp = { out: stopped }; toast("Migration stopped — open Import to review.", null, "info"); }
+          else { _pendingMp = { out: stopped }; toast("Migration stopped. Open Import to review.", null, "info"); }
         } catch (e3) {}
       });
     });
@@ -6486,6 +7026,14 @@
     // sections left unticked under "What to migrate" never run: not "planned"
     return out.concat(["analysis", "events"]).filter(function (k) { return skip[k] !== true; }).concat(["final-save"]);
   }
+  // What was left unticked, in run()'s own words: "tools", "tools:pre_call", "analysis:keys".
+  function mpSkippedKeys(skip, phases, parts) {
+    var out = Object.keys(skip).filter(function (k) { return skip[k] === true; });
+    if (!skip.tools) Object.keys(phases).forEach(function (k) { if (phases[k] === true) out.push("tools:" + k); });
+    var an = parts.analysis || {};
+    if (!skip.analysis) Object.keys(an).forEach(function (k) { if (an[k] === true) out.push("analysis:" + k); });
+    return out;
+  }
   // ---- a migration's progress survives a reload / a session-expiry redirect ----
   // While a run goes, what it has done so far is kept in this tab's
   // sessionStorage (same tab, same site; nothing secret: section names, counts,
@@ -6493,7 +7041,7 @@
   // sent to the login page mid-run, the next page finds it and the Import tab
   // shows "Last migration was interrupted" with what was done.
   var MP_RUN_KEY = "promptport-v41-mp-run";
-  var MP_PART = "stopped part-way — check it on the page";
+  var MP_PART = "stopped part-way. Check it on the page";
   var MP_RUN_MAX_AGE = 12 * 3600 * 1000;
   // A note / warning can quote a tool or webhook URL (with a ?key= token): the
   // stored copy keeps only its host.
@@ -6517,8 +7065,9 @@
     if (!rec || typeof rec !== "object" || rec.v !== 1 || typeof rec.bot !== "string" || !Array.isArray(rec.planned) || !Array.isArray(rec.results)) return null;
     if (!(+rec.at > 0) || Date.now() - +rec.at > MP_RUN_MAX_AGE) { mpRunClear(); return null; }
     return {
-      v: 1, bot: str(rec.bot, 64).toLowerCase(), at: +rec.at, src: str(rec.src, 200), reached: str(rec.reached, 40),
+      v: 1, bot: str(rec.bot, 64).toLowerCase(), at: +rec.at, src: str(rec.src, 200), reached: str(rec.reached, 40), touched: rec.touched === true,
       planned: rec.planned.filter(function (k) { return typeof k === "string"; }).slice(0, 20).map(function (k) { return k.slice(0, 40); }),
+      skipped: (Array.isArray(rec.skipped) ? rec.skipped : []).filter(function (k) { return typeof k === "string"; }).slice(0, 20).map(function (k) { return k.slice(0, 40); }),
       results: rec.results.filter(function (r) { return r && typeof r === "object" && typeof r.section === "string"; }).slice(0, 20).map(mpRunSlim)
     };
   }
@@ -6570,13 +7119,13 @@
       if (!seen[k] && i <= upTo) results.push({ section: k, ok: false, reason: MP_PART, failedItems: [] });
     });
     return { ok: false, interrupted: true, interruptWhy: auth ? "session expired (logged out)" : "the page was reloaded or left",
-      srcName: rec.src, results: results, planned: rec.planned, notes: [], warnings: [],
+      srcName: rec.src, results: results, planned: rec.planned, skipped: rec.skipped, notes: [], warnings: [],
       backupNote: "Undo isn't available for this migration: its backup was lost when the page was left." };
   }
   function mpInterruptNotice() {
     setTimeout(function () {
       try {
-        if (mpInterruptedHere() && !UI.card) toast("The last Magic Port migration was interrupted — open Import to see what was done.", null, "info");
+        if (mpInterruptedHere() && !UI.card) toast("The last Magic Port migration was interrupted. Open Import to see what was done.", null, "info");
       } catch (e) {}
     }, 1200);
   }
@@ -6602,7 +7151,7 @@
   function mpXtabHeld(bot) {
     try { return mpXtabLive(mpXtabRead(MP_XTAB_KEY + (bot || "-"))); } catch (e) { return false; }
   }
-  var MP_XTAB_TEXT = "A Magic Port migration onto this bot is already running in another tab — wait for it to finish there, then try again.";
+  var MP_XTAB_TEXT = "A Magic Port migration onto this bot is already running in another tab. Wait for it to finish there, then try again.";
   function mpXtabAcquire(bot) {
     var k = MP_XTAB_KEY + (bot || "-"), id = Date.now().toString(36) + Math.random().toString(36).slice(2), cur;
     try {
@@ -6631,8 +7180,9 @@
   async function runMagicPortImport(config, arrayBuffer, opts) {
     var skipSecs = (opts && opts.skip && typeof opts.skip === "object") ? opts.skip : {};
     var skipPhases = (opts && opts.skipPhases && typeof opts.skipPhases === "object") ? opts.skipPhases : {};
+    var skipParts = (opts && opts.skipParts && typeof opts.skipParts === "object") ? opts.skipParts : {};
     // One migration at a time: a second one would write over the first.
-    if (_mpRun) { toast("A Magic Port migration is already running — wait for it to finish.", null, "info"); return; }
+    if (_mpRun) { toast("A Magic Port migration is already running. Wait for it to finish.", null, "info"); return; }
     // …and never while another job (an export tour, an import, Replace) drives the page.
     if (!ppLock("migrate")) { toast(ppBusyText(), null, "info"); return; }
     var xtab = _mpXtab = mpXtabAcquire(pageBotId());
@@ -6645,9 +7195,10 @@
     // The run is tied to the bot it started on: if the page moves to another bot
     // (SPA navigation) every later step and hook stops instead of writing there.
     var run = _mpRun = { paused: false, bot: pageBotId(), moved: false };
+    var runAt = ppHere();
     _mpCut = null;   // a new run replaces any older interrupted report
     var rec = run.rec = { v: 1, bot: run.bot, at: Date.now(), src: String((config && config.source && config.source.botName) || "").slice(0, 200),
-      planned: [], results: [], reached: "" };
+      planned: [], results: [], reached: "", skipped: mpSkippedKeys(skipSecs, skipPhases, skipParts) };
     try { rec.planned = mpPlannedSections(config, skipSecs); } catch (e) {}
     mpRunSave(rec);
     // Moved = the page now shows a different bot (or no bot) — but a bounce to
@@ -6660,19 +7211,35 @@
       }
       return run.moved;
     }
+    // Called just before the run types, picks, presses or pastes something on its own
+    // bot: from then on no report may say that nothing was changed.
+    function touch() {
+      if (botMoved()) return;
+      var st = mpStepOnScreen(), on = !!st && rec.planned.indexOf(st) > rec.planned.indexOf(rec.reached);
+      if (rec.touched && !on) return;
+      rec.touched = true; if (on) rec.reached = st;
+      mpRunSave(rec);
+    }
+    var untouch = [];   // puts the page helpers back after the run
     var keepFocus = focusKeeper();   // the run drives the page; focus goes back to the panel after
     var status, runningHtml, out;
     var MPI = window.MagicPortImport, MPD = window.MagicPortDom, origAuth = null;
     // Painted again whenever the Import tab is opened while the run is going.
     run.paint = function () {
     freshPanel("Magic Port — migrating…");
-    status = el("div", "rs-note rs-working");
+    status = el("div", "rs-note rs-working rs-mp-status");
     status.innerHTML = IC.spin + "<span>Writing sections… do not navigate away.</span>";
     status.setAttribute("aria-live", "polite");
     if (runningHtml == null) runningHtml = status.innerHTML;
     if (run.paused) run.onPause(true);
     try {
-      var scene = el("div"); scene.innerHTML = FX.portScene("Source bot", "This bot");
+      var scene = el("div", "rs-mp-scene"); scene.setAttribute("aria-hidden", "true");
+      scene.innerHTML = '<span class="rs-mp-dst">' + icPath("M6 9h12v9H6zM12 9V5.5M12 5.5h.01M9.5 13h.01M14.5 13h.01", 28) + '<span>This bot</span></span>' +
+        '<svg class="rs-mp-arrow" width="16" height="32" viewBox="0 0 16 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path class="rs-mp-flow" d="M8 31V5"/><path d="M2.5 8.5L8 3l5.5 5.5"/></svg>' +
+        '<span class="rs-mp-src">' + icPath(IC_D.doc, 28) + '<span class="rs-mp-src-n"></span></span>';
+      var srcName = mpShow((opts && opts.fileName) || rec.src).trim(), srcN = scene.querySelector(".rs-mp-src-n");
+      srcN.textContent = srcName || "Source bot";
+      if (srcName) srcN.title = srcName;
       panel.appendChild(scene);
     } catch (e) {}
     panel.appendChild(status);
@@ -6697,11 +7264,11 @@
       var g1 = isTwoField() ? twoFieldEditors() : null;
       if (!g1 || (g1.fm && g1.mp)) bk = await runExclusive(function () { return snapshotBuckets("migrate"); });
     } catch (e) { bk = null; }
-    if (bk && bk.partial) bk = null;   // a field read cut short is no backup to Undo with
+    if (bk && (bk.partial || botMoved())) bk = null;   // a field read cut short, or another bot's text, is no backup to Undo with
     var bkHasText = !!(bk && (bk.sections || []).some(function (x) { return x && x.text && String(x.text).trim(); }));
     if (bkHasText) {
       bk.botId = run.bot; bk.magicPort = true; _lastBackup = bk;
-      if (bk.short && bk.short.length) run.backupNote = "The Undo backup of " + bk.short.join(", ") + " came back a bit shorter than the field showed — check it before relying on Undo.";
+      if (bk.short && bk.short.length) run.backupNote = "The Undo backup of " + bk.short.join(", ") + " came back a bit shorter than the field showed. Check it before relying on Undo.";
     }
     else run.backupNote = bk
       ? "Undo isn't offered for this migration: the prompt fields were empty before it, so there is nothing to put back."
@@ -6727,6 +7294,18 @@
         };
       }
     } catch (e) { origAuth = null; }
+    // The page helpers that change something. Opening a section or a tab does not.
+    ["setReactInput", "clickEl", "pressSequence", "clickButtonByText", "selectSingleOption", "selectMenuByClick", "setSingleDropdown", "v2PickCombo", "v2SetSwitch", "v2SaveAll"].forEach(function (k) {
+      var f = MPD && MPD[k];
+      if (typeof f !== "function") return;
+      MPD[k] = function (t) {
+        var nav = false;
+        try { nav = (k === "clickEl" || k === "pressSequence") && !!(t && t.closest && t.closest("[role='tab'], nav, a, [data-outline-item]")); } catch (e) {}
+        if (!nav) touch();
+        return f.apply(this, arguments);
+      };
+      untouch.push(function () { MPD[k] = f; });
+    });
 
     // The destination's own config comes from the page's answers the
     // interceptor kept: fetch the current set before the run reads it.
@@ -6736,6 +7315,7 @@
       // "What to migrate": sections the user switched off (never run).
       skip: skipSecs,
       skipPhases: skipPhases,
+      skipParts: skipParts,
       // Record a finished step for a cut-off report (may be called again for
       // the same section; the last result wins).
       onStep: function (r) { mpRunStep(rec, r); },
@@ -6777,12 +7357,13 @@
           var skipped = [];
           var matched = (plan.matched || []).filter(function (m) {
             if (m && m.file && !mpEmptyPromptFile(m.file.text)) return true;
-            skipped.push(((m && m.sec && m.sec.title) || "Prompt") + " — the source file was empty; left as is");
+            skipped.push(((m && m.sec && m.sec.title) || "Prompt") + ": the source file was empty; left as is");
             return false;
           });
           // First pass writes all buckets; then each bucket that didn't take is
           // retried individually (up to 3 attempts total), and the rest proceed.
-          var results = matched.length ? await runImport(matched) : [];
+          if (matched.length) touch();
+          var results = matched.length ? await runImport(matched, runAt) : [];
           var byTitle = {}; results.forEach(function (r) { byTitle[r.title] = r; });
           var failed = [];
           for (var i = 0; i < matched.length; i++) {
@@ -6791,7 +7372,7 @@
             var ok = !!(r0 && r0.ok);
             for (var a = 1; a <= 2 && !ok; a++) { // 2 more tries → 3 total
               if (botMoved()) break;
-              try { var res = await runImport([m]); ok = !!(res[0] && res[0].ok); } catch (e) { ok = false; }
+              try { var res = await runImport([m], runAt); ok = !!(res[0] && res[0].ok); } catch (e) { ok = false; }
               if (!ok) await sleep(250);
             }
             if (!ok) failed.push(m.sec.title);
@@ -6826,8 +7407,11 @@
           // 2026-11-03). Paste HTML as HTML — through the same sanitizer as
           // every other import (the file is untrusted input).
           var isHtml = /^\s*</.test(t) && /<\/(p|h[1-6]|ul|ol|li|span|div|strong|em)>/i.test(t);
-          var html = isHtml ? sanitizeHtml(t) : mdToHydratedHtml(isTwoField() ? (d2NewUi() ? rezolvApiRefsMd(endCallRefsMd(t)) : endCallRefsMd(t)) : t);   // the imported analysis prompt
-          return await pasteHtmlIntoEditor(editorEl, html);
+          var html = isHtml ? (isTwoField() ? endCallTyped(sanitizeHtml(t)) : sanitizeHtml(t)) : mdToHydratedHtml(isTwoField() ? (d2NewUi() ? rezolvApiRefsMd(endCallRefsMd(t)) : endCallRefsMd(t)) : t);   // the imported analysis prompt
+          // blank text would CLEAR the bot's prompt: never from an import
+          if (!htmlToText(html).replace(/\s+/g, "")) return false;
+          touch();
+          return await pasteHtmlIntoEditor(editorEl, html, { stop: botMoved });
         } catch (e) { return false; }
       }
     };
@@ -6844,8 +7428,10 @@
         if (!paused && tfActive) toolFix(true);
         try {
           status.innerHTML = paused
-            ? IC.pause + "<span>Paused — bring this tab to the front to continue. The dashboard only responds while its tab is visible.</span>"
+            ? IC.pause + "<span>Paused. Bring this tab to the front to continue. The dashboard only responds while its tab is visible.</span>"
             : runningHtml;
+          status.classList.toggle("rs-mp-paused", !!paused);
+          ppTakeover.pause(!!paused);
         } catch (e) {}
       };
     } catch (e) {}
@@ -6876,7 +7462,13 @@
     try {
       // Surface the export-time "not ported" notes (non-API tools, extra languages)
       // on the results report too, so the final summary is complete.
-      out.notes = (out.notes || []).concat(config.notes || []);
+      // (not the ones about a part of Post-call analysis that was left unticked)
+      var offNow = function (k) { return rec.skipped.indexOf("analysis") !== -1 || rec.skipped.indexOf("analysis:" + k) !== -1; };
+      out.notes = (out.notes || []).concat((config.notes || []).filter(function (n) {
+        return !((/^Analysis key/.test(n) && offNow("keys")) || (/^Analysis model/.test(n) && offNow("prompt")));
+      }).map(function (n) {   // a file made before v7.1: the import adds this same note in today's words, so it must not show twice
+        return String(n).replace("header(s) — headers are not ported; add", "header(s). Headers are not ported: add");
+      }));
       // Every section's own notes / warnings (de-duplicated).
       out.warnings = (out.warnings || []).slice();
       (out.results || []).forEach(function (r) {
@@ -6892,22 +7484,32 @@
       try { console.debug("[PromptPort] Magic Port report failed:", e); } catch (e2) {}
       out = { ok: false, results: [{ section: "run", ok: false, reason: MP_STOPPED }], notes: [], warnings: [], backupNote: run.backupNote };
     }
+    out.touched = !!rec.touched;
     } finally {
+      untouch.forEach(function (f) { f(); });
       try { if (origAuth && MPD) MPD.isAuthRedirect = origAuth; } catch (e) {}
       mpRunClear();   // the run ended here (not cut off): no "interrupted" report
       _mpRun = null;
       mpXtabRelease(xtab); _mpXtab = null;
       ppUnlock("migrate");
     }
+    // Each section saves itself; the final save says whether anything was left over.
+    try {
+      if (pageBotId() === run.bot) {
+        var ran = ((out && out.results) || []).filter(function (r) { return r && r.section !== "run"; });
+        if (ran.some(function (r) { return r.section === "final-save" && r.ok; })) dockSaved();
+        else if (ran.length && dockPageUnsaved() !== false) dockDirty("import", true);
+      }
+    } catch (e) {}
 
     // Finished while the user is elsewhere (another tab, or the panel closed):
     // leave what they are doing alone; the Import tab shows the results.
     if (UI.card && currentTab === "import") { renderMagicPortResults(out); keepFocus(); return; }
     _pendingMp = { out: out };
-    toast("Migration finished — open Import to review.", null, "info");
+    toast(out && out.moved ? "Migration stopped: another bot was opened. Open Import to review." : "Migration finished. Open Import to review.", null, "info");
   }
 
-  var MP_STOPPED = "stopped unexpectedly — reload the page and check the bot";
+  var MP_STOPPED = "stopped unexpectedly. Reload the page and check the bot";
   // A section key the results screen has no label for, as a readable title:
   // "webhooksV2" → "Webhooks V2", "final-save" → "Final Save".
   function mpTitleCase(key) {
@@ -6928,7 +7530,7 @@
   }
   function renderMagicPortResults(out) {
     freshPanel("Magic Port — results");
-    out = out || { ok: false, results: [], notes: [] };
+    out = mpShowAll(out || { ok: false, results: [], notes: [] });
     var results = (out && out.results) || [];
     var okN = results.filter(function (r) { return r && r.ok; }).length;
     var LABEL0 = { run: "Migration", variables: "Variables", tools: "Tools", prompt: "Prompt", languageVoice: "Language", llmStt: "LLM and STT", callConfig: "Call settings", analysis: "Post-call analysis", events: "Webhooks", "final-save": "Final save", commit: "Save" };
@@ -6940,7 +7542,7 @@
     var authStopped = !moved && results.some(function (r) { return r && r.reason === "auth-redirect"; });
     // A run cut off by a reload / a login redirect (rebuilt from what it stored).
     var cut = !moved && !!out.interrupted;
-    var stopWhy = moved ? "you moved to another bot — stopped here" : "session expired (logged out) — stopped here";
+    var stopWhy = moved ? "you moved to another bot, stopped here" : "session expired (logged out), stopped here";
     // The last section that finished before a stop.
     var lastDone = "";
     for (var li = 0; li < results.length; li++) {
@@ -6967,13 +7569,13 @@
       }
     });
     // A stop (session expired / moved to another bot): the sections after it never ran.
-    var notRun = [];
+    var notRun = [], notRunKeys = [];
     if (moved || authStopped || cut) {
       var ran = {}; results.forEach(function (r) { if (r) ran[r.section] = 1; });
-      (out.planned || []).forEach(function (k) { if (!ran[k]) notRun.push(LABEL[k] || mpTitleCase(k)); });
-      notRun.forEach(function (t) { failures.push({ title: t, item: "", why: "not run — " + (moved ? "you moved to another bot" : cut ? String(out.interruptWhy || "the page was left") : "session expired") }); });
+      (out.planned || []).forEach(function (k) { if (!ran[k]) { notRun.push(LABEL[k] || mpTitleCase(k)); notRunKeys.push(k); } });
+      notRun.forEach(function (t) { failures.push({ title: t, item: "", why: "not run: " + (moved ? "you moved to another bot" : cut ? String(out.interruptWhy || "the page was left") : "session expired") }); });
     }
-    if (cut && !failures.length) failures.push({ title: "Migration", item: "", why: "interrupted before it finished — check the bot" });
+    if (cut && !failures.length) failures.push({ title: "Migration", item: "", why: "interrupted before it finished. Check the bot" });
     // A run that stopped before importing anything (e.g. this dashboard isn't a
     // supported destination) reports no per-section results — that is a failure,
     // never "Porting Successful".
@@ -6993,18 +7595,26 @@
           /the Ringg greenbot callback was set to /.test(n)) { infoNotes.push(n); return false; }
       return true;
     });
+    // "Time taken: 72 s in all — variables 4 s, …": the total only.
+    infoNotes = infoNotes.map(function (n) { return n.replace(/^(Time taken: \d+ s) in all\b.*$/, "$1"); });
     infoNotes.sort(function (a, b) { return (/^Time taken: /.test(a) ? 1 : 0) - (/^Time taken: /.test(b) ? 1 : 0); });
     // "What to migrate": the parts switched off — information, never an item to check.
     // (named as on the "What to migrate" checklist)
     var WTM_LABEL = { prompt: "Prompt", variables: "Variables", languageVoice: "Language", analysis: "Post-call analysis",
       tools: "Tools", events: "Webhooks", llmStt: "LLM and STT", callConfig: "Call settings" };
+    // Told in the closed "Details" row (nothing to check on the screen itself).
+    var detailNodes = [];
+    notes = notes.filter(function (n) { if (!/^Created by this run\b/.test(n)) return true; detailNodes.push(n); return false; });
+    var AN_LABEL = { prompt: "Prompt", model: "Model", keys: "Keys" };
     var PH_LABEL = { pre_call: "Pre-call", on_call: "On-call", post_call: "Post-call" };
     var skippedSecs = (Array.isArray(out.skipped) ? out.skipped : []).map(function (k) {
       var m = /^tools:(.+)$/.exec(String(k));
       if (m) return "Tools – " + (PH_LABEL[m[1]] || m[1]);
+      m = /^analysis:(.+)$/.exec(String(k));
+      if (m) return "Post-call analysis – " + (AN_LABEL[m[1]] || m[1]);
       return WTM_LABEL[k] || LABEL[k] || mpTitleCase(k);
     });
-    if (skippedSecs.length) infoNotes.unshift("Not migrated (not selected): " + skippedSecs.join(", ") + ".");
+    if (skippedSecs.length) detailNodes.push("Not migrated (not selected): " + skippedSecs.join(", ") + ".");
     var leftovers = [];   // { title, items }
     results.forEach(function (r) {
       var l = r && uniqStr(r.leftovers);
@@ -7030,24 +7640,27 @@
         panel.appendChild(lb);
       }
     }
+    var hasBackup = !!(_lastBackup && !_lastBackup.undone);
+    if (changedSomething && hasBackup && backupIsHere(_lastBackup)) detailNodes.push("Backup kept: this bot's prompt fields as they were just before the migration.");
+    // One closed row for all of it, just above "Time taken".
+    function appendDetails() {
+      if (!detailNodes.length) return;
+      var det = ppDetails("Details", detailNodes);
+      det.classList.add("rs-mp-more");
+      panel.appendChild(det);
+    }
     function backupFooter() {
-      if (_lastBackup && !_lastBackup.undone) appendBackupActions(footer(), "Backup kept — this bot's prompt fields as they were just before the migration.");
+      if (hasBackup) appendBackupActions(footer(), "");
       else if (out.backupNote) panel.appendChild(lineRow("!", null, out.backupNote));
     }
 
-    // Happy path: everything imported, nothing to check → smiley + "Porting Successful".
+    // Happy path: everything imported, nothing to check → "Porting Successful".
     if (!anyFail && !checkN) {
-      var smiley = '<svg class="rs-smile" width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-        '<circle pathLength="1" cx="12" cy="12" r="9"></circle>' +
-        '<path pathLength="1" d="M8 14.5a5 5 0 0 0 8 0"></path>' +
-        '<line x1="9" y1="9.5" x2="9" y2="10"></line>' +
-        '<line x1="15" y1="9.5" x2="15" y2="10"></line></svg>';
-      var wrap = el("div", "rs-mp-success");
-      var face = el("div"); face.innerHTML = smiley; wrap.appendChild(face);
-      FX.celebrate(face, true);
-      wrap.appendChild(el("div", "rs-donehead-t", "Porting Successful"));
-      wrap.appendChild(el("div", "rs-donehead-s", skippedSecs.length ? "Everything you selected was imported and saved." : "The whole bot was imported and saved."));
-      panel.appendChild(wrap);
+      var wrap = el("div", "rs-donehead rs-mp-head rs-mp-success"), wt = el("div");
+      wrap.innerHTML = IC.done;
+      wt.appendChild(el("div", "rs-donehead-t", "Porting Successful"));
+      wt.appendChild(el("div", "rs-donehead-s", skippedSecs.length ? "Everything you selected was imported and saved." : "The whole bot was imported and saved."));
+      wrap.appendChild(wt); panel.appendChild(wrap);
       // Items that were already on this bot were left as they were: say so.
       var already = results.filter(function (r) { return r && +r.alreadyPresent > 0; });
       if (already.length) {
@@ -7059,25 +7672,31 @@
         });
         panel.appendChild(ab);
       }
+      appendDetails();
       infoNotes.forEach(function (n) { panel.appendChild(el("div", "rs-note", n)); });
       backupFooter();
-      setLinks(true);
       return;
     }
 
-    var head = el("div", "rs-donehead");
+    function failLine(f) {
+      // A reason that already names Magic Port stands alone (no "Migration — Magic Port …").
+      return f.item ? (f.title + ": " + f.item + (f.why ? " (" + f.why + ")" : ""))
+        : (f.why && /^Magic Port\b/.test(f.why) ? f.why : (f.title + (f.why ? ": " + f.why : "")));
+    }
+    var head = el("div", "rs-donehead rs-mp-head");
     head.innerHTML = anyFail ? IC.err.replace(/width="24" height="24"/, 'width="42" height="42" class="rs-shake"') : IC.done;
     var ht = el("div");
-    var headT = moved ? "You moved to another bot — migration stopped" + (lastDone ? " after " + lastDone : " before it changed anything") + "."
+    var headT = moved ? "You moved to another bot. Migration stopped" + (lastDone ? " after " + lastDone : out.touched ? " partway" : " before it changed anything") + "."
       : cut ? "Last migration was interrupted" + (lastDone ? " after " + lastDone : "") + "."
       : anyFail ? (okN ? "Migrated with failures" : "Migration did not complete")
-      : "Migrated — please check " + mpCount(checkN, "item");
-    var headS = moved ? "Nothing more was written. Go back to the bot you started on to check it; the rest of the list below was not migrated."
-      : cut ? "It stopped because " + String(out.interruptWhy || "the page was left") + ". Here is what was done" + (out.srcName ? " (from " + out.srcName + ")" : "") + "; sections marked not run were not migrated — check the bot and run the migration again if needed."
-      : anyFail ? "Some items were NOT imported — review the list below."
+      : "Migrated. Please check " + mpCount(checkN, "item");
+    var headS = moved ? (lastDone || out.touched ? "The first bot may hold partial changes. Go back to it and check it. Nothing was written on the other bot."
+        : "Nothing was written. Go back to the first bot and run the migration again.")
+      : cut ? "It stopped because " + String(out.interruptWhy || "the page was left") + ". Here is what was done" + (out.srcName ? " (from " + out.srcName + ")" : "") + "; sections marked not run were not migrated. Check the bot and run the migration again if needed."
+      : anyFail ? (okN ? "" : failures.length === 1 ? failLine(failures[0]) : "Some items were NOT imported. Review the list below.")
       : "Everything was imported. Look over the points below.";
     ht.appendChild(el("div", "rs-donehead-t", headT));
-    ht.appendChild(el("div", "rs-donehead-s", headS));
+    if (headS) ht.appendChild(el("div", "rs-donehead-s", headS));
     head.appendChild(ht); panel.appendChild(head);
 
     // Per-section summary (✓ / ✕) with "N created · M already there".
@@ -7089,44 +7708,48 @@
       if (r.alreadyPresent != null && +r.alreadyPresent > 0) parts.push(r.alreadyPresent + " already there");
       return parts.join(" · ");
     };
+    // A section's row: [its icon] name [✓ / ✕ / ! / ○] what happened
+    function resRow(dot, key, title, meta) {
+      var row = lineRow(dot, null, title, meta), d = row.querySelector(".rs-line-dot");
+      row.classList.add("rs-mp-res");
+      if (dot !== "○") d.innerHTML = dot === "✓" ? IC.check : dot === "✕" ? icPath(IC_D.cross, 20, 2) : IC.warn;
+      row.insertBefore(d, row.querySelector(".rs-line-meta"));
+      row.insertAdjacentHTML("afterbegin", mpSecIcon(key, 22));
+      return row;
+    }
     results.forEach(function (r) {
       if (!r) return;
       var title = LABEL[r.section] || r.section;
       var nFail = (r.failedItems || []).length + (r.missing || []).length;
       if (r.ok && !nFail) {
-        panel.appendChild(lineRow((r.warnings || []).length ? "!" : "✓", null, title, countsOf(r) || "done"));
+        panel.appendChild(resRow((r.warnings || []).length ? "!" : "✓", r.section, title, countsOf(r) || "done"));
       } else {
         var cm = countsOf(r);
-        panel.appendChild(lineRow("✕", null, title, null, (nFail ? (mpCount(nFail, "item") + " failed") : "failed") + (cm ? " · " + cm : "")));
+        panel.appendChild(resRow("✕", r.section, title, (nFail ? (mpCount(nFail, "item") + " failed") : "failed") + (cm ? " · " + cm : "")));
       }
     });
-    notRun.forEach(function (t) { panel.appendChild(lineRow("○", null, t, "not run")); });
+    notRun.forEach(function (t, i) { panel.appendChild(resRow("○", notRunKeys[i], t, "not run")); });
 
-    // Explicit failed-items block (what did NOT get imported): one line per item.
+    // What did NOT get imported, one line per item: first in the Details row
+    // (the rows above still say how many failed; the tick below asks for a look).
     if (anyFail) {
       var fb = callout("bad", "Not imported", null);
       var list = el("div", "rs-co-list");
-      failures.forEach(function (f) {
-        var line = el("div", "rs-co-line");
-        // A reason that already names Magic Port stands alone (no "Migration — Magic Port …").
-        var label = f.item ? (f.title + ": " + f.item + (f.why ? " (" + f.why + ")" : ""))
-          : (f.why && /^Magic Port\b/.test(f.why) ? f.why : (f.title + (f.why ? " — " + f.why : "")));
-        line.textContent = "• " + label;
-        list.appendChild(line);
-      });
+      failures.forEach(function (f) { list.appendChild(el("div", "rs-co-line", "• " + failLine(f))); });
       fb.querySelector("div:last-child").appendChild(list);
-      panel.appendChild(fb);
+      detailNodes.unshift(fb);
     }
 
     appendChecks();
+    appendDetails();
     infoNotes.forEach(function (n) { panel.appendChild(el("div", "rs-note", n)); });
     if (changedSomething) backupFooter();
 
     // Close behaviour: if anything failed, DON'T let the user close until they
     // acknowledge the failed list (consent-gated Close, same wiggle pattern).
     if (anyFail) {
-      var c = mpConsentBlock("I have reviewed the items above that were <b>not imported</b> and understand they were left out. I'll handle them manually if needed.");
-      panel.appendChild(c.wrap);
+      var c = mpConsentBlock("I've reviewed what was <b>not imported</b>.");
+      c.wrap.classList.add("rs-mp-ack");
       // Until it is acknowledged, the report survives closing / switching tabs:
       // the Import tab shows it again.
       var pend = _pendingMp = { out: out, ack: false };
@@ -7136,8 +7759,13 @@
         else _pendingMp = pend;
       });
       var foot = footer();
-      var closeRow = el("div", "rs-row");
+      // Pinned above the actions, always in sight (the list itself scrolls).
+      var rule = mpRule();
+      foot.insertBefore(rule, foot.firstChild);
+      foot.insertBefore(c.wrap, rule);
+      var closeRow = el("div", "rs-row rs-mp-close");
       var closeBtn = el("button", "rs-btn rs-btn-primary", "Close");
+      closeBtn.insertAdjacentHTML("afterbegin", IC.cross);
       mpWireConsentGate(c.wrap, c.checkbox, closeBtn, function () { closePanel(); });
       pend.nagEl = closeBtn;   // a locked Close wiggles the acknowledgement and focuses its checkbox
       closeRow.appendChild(closeBtn);
@@ -7145,7 +7773,6 @@
     } else {
       addCloseRow();
     }
-    if (okN) setLinks(true);
   }
 
     // Opening the plugin lands on the Export tab in an IDLE state — it does NOT
@@ -7153,8 +7780,6 @@
     // Import or Find without waiting. The 3-pass collect runs only when you click
     // Download ZIP (or the manual ↻).
     function openPanel() {
-    untuckLauncher();   // opening the panel always brings the launcher fully out
-    clearTimeout(_tuckTimer);   // don't tuck while the panel is open
     ++opGen;            // cancel any in-flight collect from a previous view
     renderPanel(null, { idle: true });
   }
@@ -7163,7 +7788,7 @@
   // pass may land before every bucket has rendered), then either just preview the
   // counts (thenDownloadFormat falsy / manual ↻), or download — "five" = the 5
   // .md files, "two" = First Message + collated Main Prompt.
-  var NOTHING_TO_EXPORT = "Nothing to export — the bot page hasn't loaded its sections. Reload the page and try again.";
+  var NOTHING_TO_EXPORT = "Nothing to export: the bot page hasn't loaded its sections. Reload the page and try again.";
   // Magic Port has nothing to work with: no section text was read AND no bot
   // data was captured (page still loading, or the bot wasn't found).
   function magicNothingToExport(sections, captureCount) {
@@ -7210,8 +7835,6 @@
       if (thenDownloadFormat) { if (!ppLock("export")) { toast(BUSY_MSG, null, "info"); return; } holdsLock = true; }
       else if (typeof ppBusy === "function" && ppBusy()) return;
     }
-    untuckLauncher();
-    clearTimeout(_tuckTimer);
     _mpErrMsg = null; dismissErrorToasts();   // a new action clears the last export error
     // Drop stale captures BEFORE asking for fresh ones. The page can change its
     // own address after load (?tab=…, ?orchestration=…); the first reset then ran
@@ -7224,7 +7847,7 @@
     // panel's two fields are always on screen, so one pass is enough.
     var PASSES = isTwoField() ? 1 : 3;
     if (thenDownloadFormat) _exportBusy = true;
-    _lastDl = null; setLinks(false);   // a new activity started
+    _lastDl = null;   // a new activity started
     // Repaint only while the panel is open: closing it mid-way lets the read
     // (and a requested download) finish quietly instead of reopening the panel.
     function paint(secs, o) { if (UI.card && currentTab === "export") renderPanel(secs, o); }
@@ -7233,6 +7856,7 @@
     // If the user switches tabs mid-way, a preview is abandoned, but a requested
     // DOWNLOAD still completes (just without repainting a view they left).
     function live() { return myGen === opGen; }
+    if (!thenDownloadFormat) ppPreviewTk(1);   // ends in release()
     (async function () {
       var sections = null;
       try {
@@ -7276,7 +7900,7 @@
         // a few seconds to ~30 s depending on the page, so the status offers Cancel (see _mpCancel).
         var mpSecs = sections, lastStep = "";
         var mpStatus = function () {
-          if (mpCancelled()) return "Cancelling — going back to the tab you were on…";
+          if (mpCancelled()) return "Cancelling, going back to the tab you were on…";
           var st = lastStep === "LLM and STT" ? "Models" : lastStep;
           return "Collecting settings from each tab… " +
             (st === "collecting" ? "almost done" : /^back to /.test(st) ? "going " + st : st ? "now: " + st : "");
@@ -7299,12 +7923,13 @@
       if (err && err.busy) toast(err.message, null, "info");   // the Prompt section couldn't be opened: another job holds the page
       else if (thenDownloadFormat === "magic") mpError(MP_RELOAD_TEXT);
       // any other failed read: say why (a download that silently never comes is worse)
-      else if (thenDownloadFormat) toast(readFailText(err) + " — nothing was downloaded.", null, "info");
+      else if (thenDownloadFormat) toast(readFailText(err) + ". Nothing was downloaded.", null, "info");
       else if (err && err.plain) toast(err.message, null, "info");
     }).then(release, release);
     function release() {
       if (thenDownloadFormat) { _exportBusy = false; _exportDoneAt = Date.now(); _exportDoneFmt = thenDownloadFormat; }
       if (holdsLock && typeof ppUnlock === "function") ppUnlock("export");
+      if (!thenDownloadFormat) ppPreviewTk(-1);
     }
   }
 
@@ -7316,20 +7941,86 @@
     return "Couldn't read the prompt on the page (reload the page and try again)";
   }
 
-  // Why "Download 5 Buckets" is unavailable on a 2-field page, in plain words.
-  var FIVE_WHY_NONE = "Unavailable: your Main Prompt has no section titles (lines starting with #). Use Download 2 Buckets instead.";
+  // Why "5-bucket ZIP" is unavailable on a 2-field page, in plain words.
+  var FIVE_WHY_NONE = "Unavailable: your Main Prompt has no section titles (lines starting with #). Use 2-bucket ZIP instead.";
   function fiveWhyText(reason) {
     reason = String(reason || "");
     if (!reason || /No # headings/i.test(reason)) return FIVE_WHY_NONE;
-    return "Unavailable: " + reason.replace(/[.\s]+$/, "") + ". Main Prompt needs the titles # Objective, # Response Guidelines, # Conversation Flow, # FAQs in that order. Use Download 2 Buckets instead.";
+    return "Unavailable: " + reason.replace(/[.\s]+$/, "") + ". Main Prompt needs the titles # Objective, # Response Guidelines, # Conversation Flow, # FAQs in that order. Use 2-bucket ZIP instead.";
   }
-  // The unavailable state of the 5 Buckets tile: aria-disabled (focusable, so
-  // the reason is reachable by keyboard / screen reader), never the disabled attribute.
-  function setFiveUnavailable(b, off, why) {
-    b._unavailable = !!off;
-    if (off) { b.setAttribute("aria-disabled", "true"); b.title = why || FIVE_WHY_NONE; }
-    else { if (b.getAttribute("aria-disabled") === "true" && !b.hasAttribute("data-pp-busy")) b.removeAttribute("aria-disabled"); b.title = ""; }
-    if (b._whyEl) b._whyEl.textContent = off ? b.title : "";
+
+  // The 5-bucket tile of a 2-field page, on or off. Off is only aria-disabled: the tile
+  // can still be focused and pressed, and a press says why (toast). reason: fiveWhyText().
+  function setFiveUnavailable(b, off, reason) {
+    b._unavailable = off ? String(reason || FIVE_WHY_NONE) : "";
+    if (off) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled");
+    b.setAttribute("data-sub", off ? "needs # headings" : "split by # headings");
+    b.title = off ? b._unavailable : "split by # headings";
+    if (b._whyEl) b._whyEl.textContent = b.title;
+  }
+
+  RS_EXTRA.push(`
+/* ===== Export card (boards R-ExportIdle / Reading / Ready / Done). renderPanel() marks its body
+   .rs-ex and its footer .rs-ex-foot; .rs-ex-in = a fresh read (rows rise, ticks draw). ===== */
+.rs-ex .rs-card{gap:10px;min-height:36px;box-sizing:border-box;padding:4px 0;line-height:18px}
+.rs-ex .rs-card.rs-loading{gap:10px;min-height:28px;padding:0}
+.rs-ex .rs-card.rs-loading .rs-ic.rs-sk-dot{width:22px}
+.rs-ex .rs-sk-line{width:132px;max-width:100%}
+.rs-ex .rs-loading:nth-child(5n+2) .rs-grow .rs-sk-line{width:84px}
+.rs-ex .rs-loading:nth-child(5n+3) .rs-grow .rs-sk-line{width:156px}
+.rs-ex .rs-loading:nth-child(5n+4) .rs-grow .rs-sk-line{width:148px}
+.rs-ex .rs-loading:nth-child(5n+5) .rs-grow .rs-sk-line{width:56px}
+.rs-ex .rs-sk-line.rs-sk-meta{flex:none;width:44px}
+.rs-ex .rs-ex-sic{display:flex;flex:none;color:var(--ink)}
+.rs-ex .rs-ex-sic svg{display:block;transform-origin:center}
+.rs-ex .rs-card:not(.rs-loading) .rs-ic,.rs-ex .rs-card:not(.rs-loading) .rs-ic svg{width:20px;height:20px}
+.rs-ex .rs-cmeta{line-height:16px;white-space:nowrap}
+/* an empty section: amber mark, the reason on its own line under the name */
+.rs-ex .rs-card.rs-empty{flex-wrap:wrap;row-gap:0;padding:9px 0}
+.rs-ex .rs-card.rs-empty .rs-cname{color:var(--ink)}
+.rs-ex .rs-card.rs-empty .rs-cmeta{flex:0 0 100%;box-sizing:border-box;max-width:100%;padding:0 0 0 30px;text-align:left;white-space:normal;overflow-wrap:anywhere;color:var(--warn-fg)}
+/* entrances play once: rows on a fresh read, tiles when the card opens; the bars stand still */
+.rs-ex:not(.rs-ex-in) .rs-card:not(.rs-loading),.rs-ex-foot:not(.rs-ex-in) .rs-ctas>.rs-cta,.rs-ex-foot:not(.rs-ex-in) .rs-cta-wide{animation:none}
+.rs-ex:not(.rs-ex-in) .rs-card .rs-drawp{animation:none;stroke-dashoffset:0}
+/* the line under the rows: what Export does / is doing / just did */
+.rs-ex .rs-note{display:block;margin:12px 0 0;font-size:var(--fs-s);line-height:18px;color:var(--grey);overflow-wrap:anywhere}
+.rs-ex .rs-note:empty{display:none}
+.rs-ex .rs-note.rs-working{display:flex;flex-wrap:wrap;align-items:flex-start;gap:0 10px;margin-top:0;font-size:var(--fs-m);color:var(--ink)}
+.rs-ex .rs-working>svg{flex:none;width:20px;height:20px;margin-top:8px;stroke-width:2;transform-origin:center;animation:rs-spin .8s linear infinite}
+.rs-ex .rs-working>span{flex:1 1 120px;min-width:0;padding:9px 0}
+.rs-ex .rs-working>.rs-textbtn{flex:none;margin:0 -8px 0 auto}
+.rs-ex .rs-working .rs-textbtn svg{animation:none}
+.rs-ex .rs-note.rs-ex-warn{display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border-radius:var(--r-ctl);background:var(--warn-bg);color:var(--warn-fg)}
+.rs-ex .rs-ex-warn>svg{flex:none;margin-top:-1px}
+.rs-ex .rs-ex-warn>span{flex:1;min-width:0}
+.rs-ex .rs-note.rs-ex-warn:has(>span:empty){display:none}
+.rs-ex .rs-note.rs-ex-dl{display:flex;align-items:flex-start;gap:10px}
+.rs-ex .rs-ex-dl>svg{flex:none;animation:rs-popin .45s var(--rs-spring) both}
+.rs-ex .rs-ex-dl-t{flex:1;min-width:0}
+.rs-ex .rs-ex-dl-t b{display:block;font-size:var(--fs-l);line-height:24px}
+/* Cancel and Refresh preview */
+.rs-ex .rs-textbtn,.rs-ex-foot .rs-textbtn{font-size:var(--fs-m)}
+.rs-ex .rs-textbtn svg,.rs-ex-foot .rs-textbtn svg{flex:none;display:block;transform-origin:center}
+/* footer: two download tiles, Magic Port, Refresh preview (4px of the body + 7px + the hairline = the board's 12px) */
+.rs-foot.rs-ex-foot{padding-top:7px}
+.rs-ex-foot .rs-ctas{grid-template-columns:repeat(auto-fit,minmax(112px,1fr))}
+.rs-ex-foot .rs-cta:not(.rs-cta-wide){display:grid;grid-template-columns:24px auto;justify-content:center;align-content:center;align-items:center;gap:0 6px;min-height:48px;padding:6px 4px;line-height:16px;text-align:left}
+.rs-ex-foot .rs-cta:not(.rs-cta-wide) svg{display:block;width:24px;height:24px}
+.rs-ex-foot .rs-cta .rs-cta-l{white-space:nowrap}
+@media (max-width:420px){.rs-ex-foot .rs-cta:not(.rs-cta-wide){gap:0 5px;padding:6px 2px;font-size:var(--fs-s)}}
+.rs-ex-foot .rs-cta::after{display:none}
+/* the captions, and the reason a tile is off, live in the tooltip; a press on a tile that is off says it too */
+.rs-ex-foot .rs-cta.rs-cta-wide{flex-wrap:nowrap;font-size:var(--fs-l)}
+.rs-ex-foot .rs-cta.rs-cta-wide:first-child{margin-top:0}
+@media (max-height:480px){.rs-foot.rs-ex-foot{padding-top:7px}.rs-ex-foot .rs-cta:not(.rs-cta-wide){min-height:44px}}
+@media (max-height:480px) and (min-width:421px){.rs-foot.rs-ex-foot{padding-left:20px;padding-right:20px}}
+/* a very narrow window: the names need the icon's room */
+@media (max-width:350px){.rs-ex .rs-ex-sic{display:none}.rs-ex .rs-card.rs-empty .rs-cmeta{padding-left:0}}
+@media (forced-colors:active){.rs-ex .rs-sk{forced-color-adjust:none;background:GrayText}.rs-ex .rs-ex-warn{border:1px solid CanvasText}}
+`);
+  // A row's section icon: by position on 5-section pages; First Message + Main Prompt on two-field pages.
+  function exSecIcon(i, two) {
+    return '<span class="rs-ex-sic" aria-hidden="true">' + ((two && i === 1) ? IC.doc : IC.secs[i] || IC.doc) + '</span>';
   }
 
   function renderPanel(sections, opts) {
@@ -7344,63 +8035,65 @@
       return { title: s.title, text: "", source: "none" };
     });
     var reuse = UI.card && currentTab === "export";
+    var hadRows = !!(reuse && panel && panel.querySelector(".rs-card:not(.rs-loading)"));
     var body = reuse ? clearBody() : shell("export");
     currentTab = "export";
+    body.classList.add("rs-ex");
+    body.classList.toggle("rs-ex-in", !opts.noAnim && !hadRows);   // entrances play once per read, not on every repaint
+    if (UI.foot) { UI.foot.classList.add("rs-ex-foot"); UI.foot.classList.toggle("rs-ex-in", !reuse); }
+    // The dock's Export button shows its "working" ring while this card is reading the page
+    // (a preview read holds no busy lock, so the lock alone would not show it).
+    UI._reading = !idle && !opts.downloadEnabled;
+    dockSync();
 
-    var anyFound = false, ready = 0;
-    // Idle (just opened): show NO bucket rows. They appear only after the page
-    // is read (a download or Refresh preview).
-    if (!idle) secList.forEach(function (s) {
-      var ok = !!(s.text && s.text.trim());
-      if (ok) { anyFound = true; ready++; }
+    var anyFound = false;
+    // Idle (just opened) and the first moment of a read: placeholder bars only.
+    // The sections appear after the page is read (a download or Refresh preview).
+    secList.forEach(function (s, i) {
+      var ok = !idle && !!(s.text && s.text.trim());
+      if (ok) anyFound = true;
       var card = el("div", "rs-card");
-      if (loading) {
+      if (loading || idle) {
         card.className = "rs-card rs-loading";
+        card.setAttribute("aria-hidden", "true");
         card.innerHTML = '<div class="rs-ic rs-sk rs-sk-dot"></div>' +
-          '<div class="rs-grow"><div class="rs-sk rs-sk-line" style="width:56%"></div></div>' +
+          '<div class="rs-grow"><div class="rs-sk rs-sk-line"></div></div>' +
           '<div class="rs-sk rs-sk-line rs-sk-meta"></div>';
       } else if (ok) {
-        card.innerHTML = '<div class="rs-ic">' + IC.tick + '</div>' +
+        card.innerHTML = exSecIcon(i, gz) +
           '<div class="rs-grow rs-cname">' + esc(s.title) + '</div>' +
+          '<div class="rs-ic">' + IC.tick + '</div>' +
           '<div class="rs-cmeta"><span class="rs-count" data-n="' + s.text.trim().length + '">' +
-          (opts.noAnim ? s.text.trim().length.toLocaleString() : "0") + '</span> chars</div>';
+          s.text.trim().length.toLocaleString() + '</span> chars</div>';
       } else {
         card.className = "rs-card rs-empty";
-        card.innerHTML = '<div class="rs-ic">' + IC.bang + '</div>' +
+        card.innerHTML = exSecIcon(i, gz) +
           '<div class="rs-grow rs-cname">' + esc(s.title) + '</div>' +
+          '<div class="rs-ic">' + IC.warn + '</div>' +
           '<div class="rs-cmeta">' +
-          (gz ? "empty on the page" : "empty — open this section on the page, then Refresh preview") + '</div>';
+          (gz ? "empty on the page" : "empty: open this section on the page, then Refresh preview") + '</div>';
       }
       body.appendChild(card);
     });
-
-    if (!loading && !idle) {
-      if (!opts.noAnim) {
-        var counts = body.querySelectorAll(".rs-count");
-        for (var i = 0; i < counts.length; i++) countUp(counts[i]);
-      }
-      updateBadge(ready, secList.length);
-    }
 
     var idleNote = !ppOn("prompt")
       ? "Downloads the whole bot (prompt + configurations) as one Magic Port ZIP. Nothing on the page is changed."
       : gz
       ? "Reads " + tFM() + " + " + tMP() + " from this page, then downloads them. Nothing on the page is changed."
       : "Reads the 5 sections from this page, then downloads them. Nothing on the page is changed.";
-    var doneNote = "Read from the page just now — pick a format below.";
     if (idle && !_lastDl) {
-      var intro = el("div", "rs-introw");
-      intro.innerHTML = IC.note;
-      intro.appendChild(el("p", null, idleNote));
-      body.appendChild(intro);
+      body.appendChild(ppDetails("Details", [idleNote]));
     } else {
       var note = el("div", "rs-note rs-done-line");
-      if (opts.status && opts.busy) {
+      // A read or a download is on its way: spinner + what is happening.
+      var say = opts.status || (loading ? (gz ? "Copying " + tFM() + " and " + tMP() + " from the page…" : "Opening collapsed sections and copying from the page…") : "");
+      if (say && (opts.busy || (!idle && !opts.downloadEnabled))) {
         note.className += " rs-working";
         note.innerHTML = IC.spin;
-        note.appendChild(el("span", null, opts.status));
+        note.appendChild(el("span", null, say));
         if (opts.onCancel) {
-          var cx = el("button", "rs-textbtn", "Cancel");
+          var cx = el("button", "rs-textbtn");
+          cx.innerHTML = IC.cross + "Cancel";
           cx.type = "button";
           cx.title = "Stop reading the tabs and go back to the tab you were on. Nothing is downloaded.";
           // Acts on PRESS: the status repaints on every step, so a click whose
@@ -7410,46 +8103,56 @@
           cx.addEventListener("click", cxFire);   // keyboard (Enter / Space)
           note.appendChild(cx);
         }
-      } else if (opts.status) note.textContent = opts.status;
-      else if (loading) note.textContent = gz ? "Copying " + tFM() + " and " + tMP() + " from the page…" : "Opening collapsed sections and copying from the page…";
+      } else if (opts.status) {
+        // The read is over and there is something to say (nothing to export / a Magic Port error).
+        note.className += " rs-ex-warn";
+        note.innerHTML = IC.warn;
+        note.appendChild(el("span", null, opts.status));
+      }
       else if (idle) note.textContent = idleNote;
       else if (!anyFound) note.textContent = "Nothing found yet. Make sure the assistant page is loaded, then Refresh preview.";
-      else if (_lastDl) { note.appendChild(el("b", null, _lastDl)); note.appendChild(document.createTextNode(" Read from the page just now — download again in either format.")); }
-      else note.textContent = doneNote;
+      else if (_lastDl) {
+        note.className += " rs-ex-dl";
+        note.innerHTML = IC.done;
+        var dlT = el("div", "rs-ex-dl-t");
+        dlT.appendChild(el("b", null, _lastDl));
+        note.appendChild(dlT);
+      }
       if (loading || opts.status) note.setAttribute("aria-live", "polite");
       body.appendChild(note);
     }
 
     var enabled = idle || !!opts.downloadEnabled;
 
-    // "Download 5 Buckets" on a 2-field page is only possible when Main Prompt
+    // "5-bucket ZIP" on a 2-field page is only possible when Main Prompt
     // is organised under the # headings. Check the live editor (no copy).
     var five = { ok: true, reason: "" };
     if (gz && enabled) five = liveMainSplit();
 
     // One of the two download CTAs: equal tiles side by side in the sticky
-    // footer. The caption under each label (CSS ::after from data-sub) says what
-    // the file holds, so the label (= textContent) stays short and stable.
+    // footer. What the file holds (data-sub) is the tile's tooltip and accessible
+    // description, so the label (= textContent) stays short and stable.
     function mkDownloadBtn(label, sub, format, canUse, why, art) {
-      var b = el("button", "rs-btn rs-cta");
+      var b = ppJob(el("button", "rs-btn rs-cta"));
       b.innerHTML = art;
       b.appendChild(el("span", "rs-cta-l", enabled ? label : "Preparing…"));
       if (!enabled) b.classList.add("rs-preparing");
       b.setAttribute("data-sub", enabled ? sub : "");
-      b.disabled = !enabled || !canUse;
-      if (enabled && !canUse && why) { b.title = why; }
+      b.disabled = !enabled;
+      if (enabled) b.title = sub;
       // The tooltip alone can't be reached by keyboard or touch: the same reason
       // is the tile's accessible description (aria-describedby).
       if (format === "five") {
         var whyId = "rs-five-why";
-        var sr = el("span", null, enabled && !canUse && why ? why : "");
+        var sr = el("span", null, b.title);
         sr.id = whyId; sr.hidden = true;   // hidden, but still read as the description
         b._whyEl = sr;
         b.setAttribute("aria-describedby", whyId);
       }
+      if (enabled && !canUse) setFiveUnavailable(b, true, why);
       b.addEventListener("click", function () {
         if (b.disabled) return;
-        if (b._unavailable) { toast(b.title || FIVE_WHY_NONE, null, "info"); return; }
+        if (b._unavailable) { toast(b._unavailable, null, "info"); return; }
         // Always re-read the page right before downloading, so an edit made
         // after an earlier preview/download is never exported stale.
         refreshExport(format);
@@ -7459,13 +8162,12 @@
 
     var foot = footer();
     // No "5 Buckets is off / headings" callout on the 2-field page (owner's
-    // call, 2026-11-03): the 5 Buckets tile itself says "needs # headings" and
-    // its tooltip gives the reason.
+    // call, 2026-11-03): the tile's tooltip and a press on it give the reason.
     var ctas = el("div", "rs-ctas"), fiveBtn = null;
     if (ppOn("prompt")) {
-    fiveBtn = mkDownloadBtn("Download 5 Buckets", gz ? (five.ok ? "split by # headings" : "needs # headings") : "5 .md files", "five", five.ok,
+    fiveBtn = mkDownloadBtn("5-bucket ZIP", gz ? (five.ok ? "split by # headings" : "needs # headings") : "5 .md files", "five", five.ok,
       five.ok ? "" : fiveWhyText(five.reason), IC.five);
-    var twoBtn = mkDownloadBtn("Download 2 Buckets", gz ? "as on the page" : "First Message + Main Prompt", "two", true, "", IC.two);
+    var twoBtn = mkDownloadBtn("2-bucket ZIP", gz ? "as on the page" : "First Message + Main Prompt", "two", true, "", IC.two);
     ctas.appendChild(fiveBtn); ctas.appendChild(twoBtn);
     foot.appendChild(ctas);
     if (fiveBtn._whyEl) foot.appendChild(fiveBtn._whyEl);
@@ -7474,7 +8176,7 @@
     // Magic Port: the third export CTA (full-width), downloads the whole bot
     // (prompt + all configurations) as one ZIP for migration to another bot.
     if (window.MagicPort && ppOn("magic")) {
-      var mpBtn = el("button", "rs-btn rs-cta rs-cta-magic rs-cta-wide");
+      var mpBtn = ppJob(el("button", "rs-btn rs-cta rs-cta-magic rs-cta-wide"));
       mpBtn.innerHTML = IC.magic;
       mpBtn.appendChild(el("span", "rs-cta-l", enabled ? "Magic Port" : "Preparing…"));
       if (!enabled) mpBtn.classList.add("rs-preparing");
@@ -7488,7 +8190,8 @@
     UI.fiveBtn = (gz && enabled && fiveBtn) ? fiveBtn : null;
 
     var meta = el("div", "rs-foot-meta");
-    var refresh = el("button", "rs-textbtn", "↻ Refresh preview");
+    var refresh = ppJob(el("button", "rs-textbtn"));
+    refresh.innerHTML = IC.turn + 'Refresh preview';
     refresh.title = "Read the page again and show what was found, without downloading";
     refresh.disabled = !enabled;
     refresh.addEventListener("click", function () { refreshExport(null); });
@@ -7497,7 +8200,7 @@
   }
 
   // While the idle Export view is open on the Dash2 panel, re-check Main Prompt
-  // as the user edits it, so "Download 5 Buckets" turns on/off live.
+  // as the user edits it, so "5-bucket ZIP" turns on/off live.
   var _fiveRecheckT = null;
   var _fiveMpEd = null;   // the Main Prompt editor last found (refreshed in the debounce)
   // The check converts the whole Main Prompt, so it runs only for edits made
@@ -7517,21 +8220,19 @@
       _fiveMpEd = twoFieldEditors().mp;
       if (!_fiveMpEd || ed !== _fiveMpEd) return;
       var r = liveMainSplit();
-      UI.fiveBtn.disabled = !r.ok;
-      UI.fiveBtn.setAttribute("data-sub", r.ok ? "split by # headings" : "needs # headings");
-      UI.fiveBtn.title = r.ok ? "" : fiveWhyText(r.reason);
-      if (UI.fiveBtn._whyEl) UI.fiveBtn._whyEl.textContent = UI.fiveBtn.title;
+      if (UI.fiveBtn.classList.contains("rs-preparing")) return;   // a download is being prepared: its repaint checks again
+      setFiveUnavailable(UI.fiveBtn, !r.ok, fiveWhyText(r.reason));
     }, huge ? 3000 : 800);
   }, true);
 
   // ---- import panels ------------------------------------------------------
   function freshPanel(titleText) {
     var a = /find/i.test(titleText) ? "find" : (/import|magic port/i.test(titleText) ? "import" : "export");
-    return shell(a);
+    return shell(a, /magic port/i.test(titleText) ? "magic" : null);
   }
 
   // A list row. The status is carried by the icon's shape, not colour:
-  // ✓ filled · ✕ outlined · ! outlined · — = ? dashed · • bullet.
+  // ✓ green tick · ✕ on a red tint · ! on an amber tint · — = ? grey · • bullet.
   function lineRow(dotChar, dotColor, text, meta, sub) {
     var kind = { "✓": "ok", "✕": "bad", "!": "warn", "•": "bullet", "○": "bullet alt" }[dotChar] || "skip";
     var row = el("div", "rs-line" + (kind === "skip" ? " skip" : ""));
@@ -7547,53 +8248,66 @@
   }
 
   // One field in the import review: counts + an expandable list of changed lines.
-  function diffBlock(title, diff, same) {
+  function diffBlock(title, diff, same, key, idx) {
     var wrap = el("div", "rs-diff" + (same ? " rs-same" : ""));
+    imRowDelay(wrap, idx);
     var head = el("div", "rs-diff-h");
-    head.appendChild(el("span", "rs-diff-dot", same ? "=" : "→"));
+    var dot = el("span", "rs-diff-dot"); dot.setAttribute("aria-hidden", "true"); dot.innerHTML = imSecIcon(key, title);
+    head.appendChild(dot);
     head.appendChild(el("span", "rs-diff-name", title));
     var counts = el("span", "rs-diff-n");
-    if (same) counts.textContent = "same as now — skipped";
+    if (same) counts.textContent = "same as now";
     else if (!diff) counts.textContent = "will overwrite";
-    else if (diff.skipped) counts.textContent = "very large — will overwrite";
+    else if (diff.skipped) counts.textContent = "very large, will overwrite";
     else {
       counts.appendChild(el("span", "rs-plus", "+" + diff.add));
       counts.appendChild(el("span", "rs-minus", "−" + diff.del));
     }
     head.appendChild(counts); wrap.appendChild(head);
+    if (same) {   // still reads "same as now, skipped"; drawn as two pieces, under the name and on the right
+      head.appendChild(el("span", "rs-im-sep", ", "));
+      head.appendChild(el("span", "rs-im-side", "skipped"));
+    }
     var changed = diff ? (diff.add + diff.del) : 0;
     if (!same && diff && !diff.coarse && changed > 0) {
-      var toggle = el("button", "rs-view-changes", "See changes");
+      var toggle = el("button", "rs-view-changes");
+      toggle.innerHTML = icPath(IC_D.chevDown, 20);
+      var toggleL = el("span", null, "See changes"); toggle.appendChild(toggleL);
       toggle.type = "button"; toggle.setAttribute("aria-expanded", "false");
       toggle.setAttribute("aria-label", "See changes in " + title);
       var pre = el("div", "rs-diff-pre"); pre.hidden = true;
       var shown = 0, cap = 60;
       for (var i = 0; i < diff.ops.length && shown < cap; i++) {
         var op = diff.ops[i]; if (op.t === " ") continue;
-        pre.appendChild(el("div", op.t === "+" ? "rs-dl-add" : "rs-dl-del", (op.t === "+" ? "+ " : "− ") + op.v));
+        var ln = el("div", op.t === "+" ? "rs-dl-add" : "rs-dl-del");
+        ln.appendChild(el("span", "rs-im-sign", op.t === "+" ? "+ " : "− "));
+        ln.appendChild(el("span", "rs-im-ltxt", op.v));
+        pre.appendChild(ln);
         shown++;
       }
       if (changed > cap) pre.appendChild(el("div", "rs-dl-more", "…and " + (changed - cap) + " more changed lines"));
       toggle.addEventListener("click", function () {
         pre.hidden = !pre.hidden;
-        toggle.textContent = pre.hidden ? "See changes" : "Hide changes";
+        toggleL.textContent = pre.hidden ? "See changes" : "Hide changes";
         toggle.setAttribute("aria-label", (pre.hidden ? "See changes in " : "Hide changes in ") + title);
         toggle.setAttribute("aria-expanded", pre.hidden ? "false" : "true");
       });
-      wrap.appendChild(toggle); wrap.appendChild(pre);
+      head.appendChild(toggle); wrap.appendChild(pre);
     } else if (!same && diff && diff.coarse) {
-      wrap.appendChild(el("div", "rs-diff-note", "large section — showing counts only"));
+      wrap.appendChild(el("div", "rs-diff-note", "large section, showing counts only"));
     }
     return wrap;
   }
 
-  function renderImportPlan(plan, curMap, src, ropts, at) {
+  function renderImportPlan(plan, curMap, src, ropts, at, first) {
     // The bot (or page) this review was read on: Confirm only writes there (as backupIsHere).
+    var again = !!at && !first;   // the same review painted again (Import reopened, or the page changed)
     at = at || { botId: pageBotId(), pageKey: pageKeyNow() };
     // Kept if the panel is closed, so reopening Import shows the same review.
     _pendingReview = plan && !plan.error && plan.matched && plan.matched.length ? { plan: plan, curMap: curMap, src: src, ropts: ropts, botId: at.botId, pageKey: at.pageKey } : null;
     _pendingMpConfirm = null;
     freshPanel("Import — review");
+    imScope(plan && plan.error ? "error" : "review", again);
     if (ropts && ropts.changed) {
       panel.appendChild(callout("warn", null, "The page changed after you opened this review, so the review was refreshed. Check it, then confirm again."));
     }
@@ -7602,27 +8316,26 @@
       addCloseRow();
       return;
     }
-    if (plan.detected) {
-      var det = el("div", "rs-detected");
-      det.appendChild(el("b", null, "Detected:"));
-      det.appendChild(document.createTextNode(" "));
-      det.appendChild(el("span", "rs-pill", plan.detected));
-      det.appendChild(document.createTextNode(" → "));
-      det.appendChild(el("span", "rs-pill", isTwoField() ? tFM() + " + " + tMP() : "5 buckets"));
-      panel.appendChild(det);
+    var imFile = src && src.fileName ? String(src.fileName).replace(/\p{Cf}/gu, "") : "";
+    var fileRow = el("div", "rs-im-file"), fileTxt = el("div", "rs-im-file-t");
+    if (imFile || plan.detected) {   // no name kept: what the file was recognised as
+      fileRow.innerHTML = icPath(IC_D.doc, 20);
+      var fileN = el("div", "rs-im-file-n", imFile || plan.detected); fileN.title = fileN.textContent; fileTxt.appendChild(fileN);
+      fileRow.appendChild(fileTxt); panel.appendChild(fileRow);
     }
     // A field is "same" when the file's text equals what's on the page now —
     // the same test Confirm uses to skip it.
     function isSame(m) { return !!curMap && normForDiff(curMap[m.sec.key] || "").trim() === normForDiff(m.file.text || "").trim(); }
     var changedN = 0;
-    plan.matched.forEach(function (m) {
+    plan.matched.forEach(function (m, i) {
       var same = isSame(m);
       if (!same) changedN++;
       var diff = curMap ? lineDiff(curMap[m.sec.key] || "", m.file.text || "") : null;
-      panel.appendChild(diffBlock(m.sec.title, diff, same));
+      panel.appendChild(diffBlock(m.sec.title, diff, same, m.sec.key, i));
     });
-    plan.missing.forEach(function (t) { panel.appendChild(lineRow("—", null, t, "no file — kept as is")); });
-    plan.unmatched.forEach(function (n) { panel.appendChild(lineRow("?", null, String(n).replace(/\p{Cf}/gu, ""), "unmatched — skipped")); });
+    var rowN = plan.matched.length;
+    plan.missing.forEach(function (t) { panel.appendChild(imLine(imSecIcon("", t), t, "no file, kept as is", "skip", rowN++)); });
+    plan.unmatched.forEach(function (n) { panel.appendChild(imLine(IC.doc, String(n).replace(/\p{Cf}/gu, ""), "unmatched, skipped", "skip", rowN++)); });
     if ((plan.notes || []).length) {
       var notes = el("div", "rs-notes");
       plan.notes.forEach(function (n) {
@@ -7633,27 +8346,27 @@
     }
 
     var foot = footer();
-    var row = el("div", "rs-row");
+    var row = el("div", "rs-row rs-im-pair");
     if (!plan.matched.length) {
       foot.appendChild(callout("bad", null, "Nothing in this file matched " +
         (isTwoField() ? tFM() + " / " + tMP() : "the five buckets") + ". Check the file names."));
     } else if (!changedN) {
-      foot.appendChild(callout("info", null, "Nothing to change — every field already matches the file."));
+      var none = callout("info", null, "Nothing to change: every field already matches the file.");
+      none.classList.add("rs-im-quiet");
+      foot.appendChild(none);
     } else {
-      var c = callout("warn", null, null);
-      var t = c.lastChild;
-      t.appendChild(document.createTextNode("Confirm replaces "));
-      t.appendChild(el("b", null, changedN === 1 ? "1 field" : changedN + " fields"));
-      t.appendChild(document.createTextNode(". Nothing is saved until you press " + tSave() + " on the page."));
+      var c = callout("warn", null, "Nothing is saved until you press " + tSave() + " on the page.");
+      c.classList.add("rs-im-quiet");
       foot.appendChild(c);
     }
     var cancel;
     if (plan.matched.length) {
-      var go = el("button", "rs-btn rs-btn-primary", "Confirm import");
+      var go = ppJob(el("button", "rs-btn rs-btn-primary"));
+      imFace(go, IC_D.imp, "up", "Confirm import");
       go.disabled = !changedN;
       go.addEventListener("click", async function () {
         if (go.disabled) return;
-        if (!backupIsHere(at)) { toast("This review was made on another bot — open that bot to import, or choose the file again here.", null, "info"); return; }
+        if (!backupIsHere(at)) { toast("This review was made on another bot. Open that bot to import, or choose the file again here.", null, "info"); return; }
         // One page-driving task at a time (export tour, Magic Port, replace-all).
         if (typeof ppLock === "function" && !ppLock("import")) { toast(BUSY_MSG, null, "info"); return; }
         var locked = true, unlock = function () { if (locked && typeof ppUnlock === "function") ppUnlock("import"); locked = false; };
@@ -7669,7 +8382,7 @@
           return true;
         });
         // Auto-backup the current buckets BEFORE overwriting anything.
-        go.textContent = "Backing up…";
+        imLabel(go, "Backing up…", true);
         var gen0 = opGen;
         // Backup, stale-review check, write and the after-read, all in one go.
         // The snapshot is only committed as THE backup once the write starts: a
@@ -7680,14 +8393,15 @@
           try {
             backup = await runExclusive(function () { return snapshotBuckets("import"); });
           } catch (e) {
-            return { stop: (e && e.busy) ? ppBusyText() : "Couldn't read the fields on the page for the backup — nothing was written." };
+            return { stop: (e && e.busy) ? ppBusyText() : "Couldn't read the fields on the page for the backup. Nothing was written." };
           }
+          if (!backupIsHere(at)) return { stop: "Another bot was opened. Nothing was written. Go back to the first bot and confirm again." };
           // An empty read while the review saw text means the editors weren't
           // read (not mounted, another section) — never write without a real backup.
           var hadText = !!curMap && Object.keys(curMap).some(function (k) { return meaningful(curMap[k]); });
           var bkText = (backup.sections || []).some(function (c) { return c && meaningful(c.text); });
-          if (hadText && !bkText) return { stop: "Couldn't read the current fields for the backup (they came back empty) — nothing was written. Open the prompt on the page and try again." };
-          if (backup.partial) return { stop: "Couldn't read a whole field for the backup (the copy came back cut short) — nothing was written. Try again." };
+          if (hadText && !bkText) return { stop: "Couldn't read the current fields for the backup (they came back empty). Nothing was written. Open the prompt on the page and try again." };
+          if (backup.partial) return { stop: "Couldn't read a whole field for the backup (the copy came back cut short). Nothing was written. Try again." };
           // Someone edited a field after this review opened → don't write a stale
           // plan; refresh the review against what's on the page now.
           if (curMap && src) {
@@ -7701,18 +8415,20 @@
           _lastBackup = backup;
           if (backup.short && backup.short.length) {
             var shortNames = backup.short.slice();
-            setTimeout(function () { toast("The backup of " + shortNames.join(", ") + " came back a bit shorter than the field showed — check it before relying on Undo.", null, "info"); }, 1800);
+            setTimeout(function () { toast("The backup of " + shortNames.join(", ") + " came back a bit shorter than the field showed. Check it before relying on Undo.", null, "info"); }, 1800);
           }
-          go.textContent = "Importing…";
-          var res = await runImport(toWrite);
+          imLabel(go, "Importing…", true);
+          var res = await runImport(toWrite, at);
           // Undo puts back only the fields this import actually wrote.
           backup.importedKeys = toWrite.filter(function (m, i) { return res[i] && res[i].ok; }).map(function (m) { return m.sec.key; });
           // Remember what the import left on the page, so Undo can tell whether
           // the user edited those fields afterwards.
           try {
             var aft = await runExclusive(function () { return collectSections("import"); });
-            backup.after = {};
-            aft.forEach(function (c) { backup.after[c.key] = c.text || ""; });
+            if (backupIsHere(at)) {   // never another bot's text
+              backup.after = {};
+              aft.forEach(function (c) { backup.after[c.key] = c.text || ""; });
+            }
           } catch (e) {}
           return { res: res };
         };
@@ -7722,7 +8438,7 @@
           // the Prompt section — do it all there, then come back.
           if (isTwoField()) {
             var rp = await d2OnPromptSection(job, "import");
-            out = rp.ok ? rp.value : { stop: rp.why === "busy" ? ppBusyText() : "Couldn't open the Prompt section — nothing was written." };
+            out = rp.ok ? rp.value : { stop: rp.why === "busy" ? ppBusyText() : "Couldn't open the Prompt section. Nothing was written." };
           } else out = await job();
         } catch (err) {
           unlock();
@@ -7732,7 +8448,7 @@
         if (out.stop) {
           unlock();
           _pendingReview = review0;
-          if (gen0 === opGen && UI.card) { go.disabled = false; go.textContent = "Confirm import"; cancel.disabled = false; }
+          if (gen0 === opGen && UI.card) { go.disabled = false; imLabel(go, "Confirm import"); cancel.disabled = false; }
           toast(out.stop, null, "info"); keepF();
           return;
         }
@@ -7747,11 +8463,13 @@
         var order = plan.matched.map(function (m) { return m.sec.title; });
         var all = out.res.concat(same).sort(function (x, y) { return order.indexOf(x.title) - order.indexOf(y.title); });
         unlock();
-        showImportResults(all, {}, gen0); keepF();
+        showImportResults(all, { at: at }, gen0); keepF();
       });
       row.appendChild(go);
     }
-    cancel = el("button", "rs-btn rs-btn-ghost", plan.matched.length ? "Cancel" : "Try another file");
+    cancel = el("button", "rs-btn rs-btn-ghost");
+    if (plan.matched.length) imFace(cancel, IC_D.cross, "", "Cancel");
+    else imFace(cancel, IC_D.doc, "idle", "Try another file");
     cancel.addEventListener("click", function () { _pendingReview = null; renderImportHome(); });
     row.appendChild(cancel);
     foot.appendChild(row);
@@ -7775,37 +8493,42 @@
     return cands[0];
   }
   function isBtnDisabled(b) { return !b || b.disabled || b.getAttribute("aria-disabled") === "true"; }
+  var _dashSaving = 0;   // a Save was pressed for the person; the page's answer is still to be told
   function saveToDash5() {
     // POC: PromptPort never saves a template — Save changes stays the user's.
     if (isPoc()) { toast("Check the text, then press Save changes at the bottom of the page to keep it (Cancel drops it).", null, "info"); return; }
     // New 2-field layout: the one page-wide Save in the "Unsaved changes" bar.
     if (isTwoField() && d2NewUi()) {
       var MPD = window.MagicPortDom;
-      if (!MPD.v2SaveBar()) { toast("Nothing to save — the page shows no unsaved changes."); return; }
+      if (!MPD.v2SaveBar()) { toast("Nothing to save: the page shows no unsaved changes."); return; }
       toast("Saving…");
       var seq0 = _toastSeq;
-      MPD.v2SaveAll(15000).then(function (r) {
+      _dashSaving++;
+      var saveAt = ppHere();
+      MPD.v2SaveAll(15000, function () { return !backupIsHere(saveAt); }).then(function (r) {
         if (seq0 !== _toastSeq && r.state === "saved") return;
         var g = twoFieldEditors(), tbl = !!((g.fm && g.fm.querySelector("table")) || (g.mp && g.mp.querySelector("table")));
         if (r.state === "saved" || r.state === "none") toast("Saved.");
         else if (r.state === "failed" || r.state === "blocked")
           toast("Save rejected: " + (r.text || "the page refused the save") +
-            (tbl ? " — the prompt holds a table, and this dashboard can fail to save tables; turn it into a list and save again." : ""), null, "info");
-        else toast("The dashboard didn't confirm the save — check the Prompt by hand.", null, "info");
-      }, function () { toast("Clicked Save — please confirm on the page.", null, "info"); });
+            (tbl ? ". The prompt holds a table, and this dashboard can fail to save tables. Turn it into a list and save again." : ""), null, "info");
+        else toast("The dashboard didn't confirm the save. Check the Prompt by hand.", null, "info");
+      }, function () { toast("Clicked Save. Please confirm on the page.", null, "info"); })
+        .catch(function () {}).then(function () { _dashSaving--; });
       return;
     }
     var btn = findDash5SaveButton();
-    if (!btn) { toast("Couldn't find the page's Save button — please Save on the page."); return; }
-    if (isBtnDisabled(btn)) { toast("Nothing to save — the page shows no unsaved changes."); return; }
+    if (!btn) { toast("Couldn't find the page's Save button. Please Save on the page."); return; }
+    if (isBtnDisabled(btn)) { toast("Nothing to save: the page shows no unsaved changes."); return; }
     try { btn.scrollIntoView({ block: "center" }); } catch (e) {}
     // Only toasts that appear after this snapshot count (a stale "saved" toast never does).
     var MPD5 = window.MagicPortDom, two = isTwoField();
-    var before = MPD5 && MPD5.toastSnapshot ? MPD5.toastSnapshot() : null;
+    var before = MPD5 && MPD5.toastSnapshot ? MPD5.toastSnapshot() : null, at5 = ppHere();
     btn.click();
     toast("Saving…");
     var seq = _toastSeq;
-    if (!before || !MPD5.waitToastResult) { toast("Clicked Save — please confirm on the page.", null, "info"); return; }
+    if (!before || !MPD5.waitToastResult) { toast("Clicked Save. Please confirm on the page.", null, "info"); return; }
+    _dashSaving++;
     (async function () {
       // A Save that is disabled may still be saving: wait for the page's own
       // answer. The 2-field page answers every save with a toast; the 5-field
@@ -7819,68 +8542,86 @@
       }
       if (r.state === "fail") { toast("Save rejected: " + r.text, null, "info"); return; }
       if (seq !== _toastSeq) return;   // a newer message is showing — don't cover it
-      if (r.state === "ok" || (!two && isBtnDisabled(findDash5SaveButton()))) toast("Saved.");
-      else toast("The dashboard didn't confirm the save — check the page by hand.", null, "info");
-    })().catch(function () { toast("Clicked Save — please confirm on the page.", null, "info"); });
+      if (r.state === "ok" || (!two && backupIsHere(at5) && isBtnDisabled(findDash5SaveButton()))) toast("Saved.");
+      else toast("The dashboard didn't confirm the save. Check the page by hand.", null, "info");
+    })().catch(function () { toast("Clicked Save. Please confirm on the page.", null, "info"); }).then(function () { _dashSaving--; });
   }
 
   function renderImportResults(results, opts) {
     opts = opts || {};
     freshPanel(opts.undone ? "Import — undo complete" : "Import results");
+    imScope("res");
     var okN = results.filter(function (r) { return r.ok && !r.skipped; }).length;
     var badN = results.filter(function (r) { return !r.ok; }).length;
+    var moved = results.some(function (r) { return r.moved; });   // another bot was opened: the job stopped
     var head = el("div", "rs-donehead");
-    head.innerHTML = badN && !okN ? IC.err.replace(/width="24" height="24"/, 'width="42" height="42" class="rs-shake"') : IC.done;
-    if (!badN && okN && !opts.undone) FX.celebrate(head);
+    head.innerHTML = imBadge(badN && !okN);
     var ht = el("div");
-    ht.appendChild(el("div", "rs-donehead-t", opts.undone ? (okN ? "Restored on the page" : "Nothing was restored")
+    ht.appendChild(el("div", "rs-donehead-t", moved ? (opts.undone ? "Undo stopped" : "Import stopped") : opts.undone ? (okN ? "Restored on the page" : "Nothing was restored")
       : (okN ? "Written into the page" : (badN ? "Nothing was written" : "Nothing changed"))));
-    ht.appendChild(el("div", "rs-donehead-s", okN ? "Not saved yet — press " + tSave() + " on the page." : "The page was left as it was."));
+    var hs = el("div", "rs-donehead-s" + (okN ? " rs-im-unsaved" : ""));
+    if (okN) hs.innerHTML = IC.warn;
+    var elsewhere = !!opts.at && !backupIsHere(opts.at);
+    var hsT = el("span", null, moved ? "Go back to the first bot, check its fields, then try again." : okN ? "Not saved yet. Press " + tSave() + " on the page." : "The page was left as it was.");
+    hs.appendChild(hsT);
+    if (!moved && okN && opts.at) ppAboutBot(hsT, opts.at, hsT.textContent);
+    ht.appendChild(hs);
     head.appendChild(ht);
     panel.appendChild(head);
-    results.forEach(function (r) {
-      if (r.skipped) panel.appendChild(lineRow("=", null, r.title, "unchanged — left as is"));
-      else if (r.ok && r.warn) panel.appendChild(lineRow("!", null, r.title, null, (opts.undone ? "restored" : "written") + " · " + r.warn));
-      else if (r.ok) panel.appendChild(lineRow("✓", null, r.title, opts.undone ? "restored" : "written"));
-      else panel.appendChild(lineRow("✕", null, r.title, null, r.reason || "failed"));
+    results.forEach(function (r, i) {
+      var ric = imSecIcon("", r.title);
+      if (r.skipped) panel.appendChild(imLine(ric, r.title, "unchanged, left as is", "same", i));
+      else if (r.ok && r.warn) panel.appendChild(imLine(ric, r.title, (opts.undone ? "restored" : "written") + " · " + r.warn, "warn", i));
+      else if (r.ok) panel.appendChild(imLine(ric, r.title, opts.undone ? "restored" : "written", "ok", i));
+      else panel.appendChild(imLine(ric, r.title, r.reason || "failed", "bad", i));
     });
-    panel.appendChild(el("div", "rs-note", opts.undone
-      ? "Restored to the content from just before the import. Review it, then press " + tSave() + " on the page to keep it."
-      : "Content written. Review it, then press " + tSave() + " on the page to keep it. If a field shows ✕, check it on the page and import again."));
-    if (okN) setLinks(true);   // an action finished — show the author links
+    // What the screen itself no longer says (owner, 2026-12-27) is in one closed row.
+    var more = [];
+    if (moved || elsewhere) { /* the heading says it */ }
+    else if (opts.undone) { if (okN) more.push("Restored to the content from just before the import. Review it, then press " + tSave() + " on the page to keep it."); }
+    else if (okN) more.push("Content written. Review it, then press " + tSave() + " on the page to keep it. If a field shows ✕, check it on the page and import again.");
+    else if (badN) more.push("If a field shows ✕, check it on the page and import again.");
+    var keptBk = !!(_lastBackup && !opts.undone && okN);
+    if (keptBk && backupIsHere(_lastBackup)) more.push("Backup kept: " + backupWhat() +
+      " as they were " + friendlyTime(_lastBackup.when) + ", just before this import.");
+    panel.appendChild(ppDetails("Details", more));
 
     // Safety net: a backup of the pre-import fields is held in memory. Only two
     // actions here — Undo and Download backup.
     // (nothing written → nothing to undo)
-    if (_lastBackup && !opts.undone && okN) {
-      appendBackupActions(footer(), "Backup kept — " + backupWhat() +
-        " as they were " + friendlyTime(_lastBackup.when) + ", just before this import.");
-    }
+    if (keptBk) appendBackupActions(footer(), "");
   }
-  function appendBackupActions(foot, text) {
+  // text: one line above the two buttons ("" = none); more: an element under it (a Details row).
+  function appendBackupActions(foot, text, more) {
     if (!backupIsHere(_lastBackup)) return;   // another bot's backup: no Undo here
     {
-      foot.appendChild(callout("ok", null, text));
-      var srow = el("div", "rs-row");
-      var undo = el("button", "rs-btn rs-btn-danger");
-      undo.innerHTML = IC.undo; undo.appendChild(document.createTextNode("Undo import"));
+      if (text) {
+        var kept = callout("ok", null, text);
+        kept.classList.add("rs-im-quiet");
+        foot.appendChild(kept);
+      }
+      if (more) foot.appendChild(more);
+      var srow = el("div", "rs-row rs-im-acts");
+      var undo = ppJob(el("button", "rs-btn rs-btn-danger"));
+      imFace(undo, IM_UNDO, "turn", "Undo import");
       undo._gen = opGen;
       undo.addEventListener("click", async function () {
         if (undo.disabled) return;
-        if (!backupIsHere(_lastBackup)) { toast("This backup belongs to another bot — open that bot to undo, or download the backup.", null, "info"); return; }
+        if (!backupIsHere(_lastBackup)) { toast("This backup belongs to another bot. Open that bot to undo, or download the backup.", null, "info"); return; }
         if (_lastBackup && _lastBackup.after && !undo._confirmed) {
           undo.disabled = true; var lbl = undo.lastChild; lbl.textContent = "Checking…";
           var edited = [];
           try {
             var curS = await runExclusive(collectSections), curNow = {};
             curS.forEach(function (c) { curNow[c.key] = c.text || ""; });
+            if (!backupIsHere(_lastBackup)) { undo.disabled = false; lbl.textContent = "Undo import"; toast("This backup belongs to another bot. Open that bot to undo, or download the backup.", null, "info"); return; }
             edited = (_lastBackup.importedKeys || []).filter(function (k) {
               return normForDiff(curNow[k] || "").trim() !== normForDiff(_lastBackup.after[k] || "").trim();
             }).map(function (k) { var t = targetByKey(k); return t ? t.title : k; });
           } catch (e) {
             // couldn't check for later edits: say so and ask for a second press
             undo.disabled = false; undo._confirmed = true; lbl.textContent = "Undo anyway";
-            toast((e && e.busy ? String(e.message || ppBusyText()) : readFailText(e)) + " — couldn't check for edits made after the import.", null, "info");
+            toast((e && e.busy ? String(e.message || ppBusyText()).replace(/[.\s]+$/, "") : readFailText(e)) + ". Couldn't check for edits made after the import.", null, "info");
             return;
           }
           undo.disabled = false;
@@ -7891,10 +8632,10 @@
           }
           lbl.textContent = "Undo import";
         }
-        setLinks(false); undo._gen = opGen; undoLastImport(undo);
+        undo._gen = opGen; undoLastImport(undo);
       });
       var dl = el("button", "rs-btn rs-btn-ghost");
-      dl.textContent = "Download backup";
+      imFace(dl, IC_D.exp, "dn", "Download backup");
       dl.addEventListener("click", downloadBackup);
       srow.appendChild(undo); srow.appendChild(dl);
       foot.appendChild(srow);
@@ -7938,12 +8679,14 @@
   } catch (e) {}
   var _findState = null;          // Find / Replace text and options
   var _lastReplace = null;        // { rs, repAt, tot }: the last replace that can still be undone
+  var _frLeft = null;             // { what, rs, repAt } or { what, text, empty }: how a replace / undo ended when its Find screen was gone
   function showImportResults(results, opts, gen0) {
     var okN = results.filter(function (r) { return r.ok && !r.skipped; }).length;
+    if (okN) dockDirty("import", true, opts && opts.at);   // written (or put back by Undo): not saved until the page says so
     if (UI.card && currentTab === "import" && (gen0 == null || gen0 === opGen)) { renderImportResults(results, opts); return; }
     _pendingResults = { results: results, opts: opts };
-    if (okN) setLinks(true);
-    toast((opts && opts.undone ? "Undo finished — " : "Import finished — ") + okN + (okN === 1 ? " field " : " fields ") +
+    if (results.some(function (r) { return r.moved; })) { toast((opts && opts.undone ? "Undo" : "Import") + " stopped: another bot was opened. Open Import to review."); return; }
+    toast((opts && opts.undone ? "Undo finished: " : "Import finished: ") + okN + (okN === 1 ? " field " : " fields ") +
       (opts && opts.undone ? "restored" : "written") + ". Open Import to review.");
   }
   function friendlyTime(d) {
@@ -7953,10 +8696,12 @@
   }
 
   function addCloseRow() {
-    var row = el("div", "rs-row");
-    var again = el("button", "rs-btn rs-btn-ghost", "Try another file");
+    var row = el("div", "rs-row rs-im-pair rs-ak-actions");
+    var again = el("button", "rs-btn rs-btn-ghost");
+    imFace(again, IC_D.doc, "idle", "Try another file");
     again.addEventListener("click", renderImportHome);
-    var close = el("button", "rs-btn rs-btn-ghost", "Close");
+    var close = el("button", "rs-btn rs-btn-ghost");
+    imFace(close, IC_D.cross, "", "Close");
     close.addEventListener("click", closePanel);
     again.className = "rs-btn rs-btn-primary";
     row.appendChild(again); row.appendChild(close); footer().appendChild(row);
@@ -7993,6 +8738,101 @@
     return b;
   }
 
+  // ---- Find: this screen's own look (boards R-Find, R-Replaced, find part of R-InUse) ----
+  RS_EXTRA.push(`
+/* the Find field: input + counter in one box, the two arrows outside it */
+.rs-fr-row{display:flex;align-items:center;gap:4px;margin-right:-6px}
+.rs-fr-box{flex:1 1 auto;min-width:0;height:var(--h);box-sizing:border-box;display:flex;align-items:center;border:1px solid var(--field);border-radius:var(--r-ctl);background:var(--white)}
+.rs-fr-box>.rs-input{flex:1 1 0;min-width:0;width:auto;height:100%;padding:0 12px;border:0;background:transparent}
+.rs-fr-box>.rs-input:focus-visible{outline:none}
+.rs-fr-box:has(>.rs-input:focus-visible){outline:2px solid var(--green);outline-offset:2px}
+.rs-fr-box>.rs-counter{flex:none;min-width:0;padding:0 12px 0 0;line-height:18px;white-space:nowrap}
+.rs-fr-box>.rs-counter:empty{display:none}
+.rs-fr-row>.rs-findnav{flex:none;gap:4px}
+.rs-fr-rep::placeholder{font-size:var(--fs-s)}
+.rs-fr-rep:placeholder-shown{text-overflow:ellipsis}
+.rs-fr-opts{margin:0}
+/* results: section icon, name, mark, count; a reason runs under the name */
+.rs-fr-result>.rs-result-h,.rs-fr-result>.rs-result-empty{overflow-wrap:anywhere}
+.rs-fr-result>.rs-result-empty+.rs-line{margin-top:4px}
+.rs-fr-result>.rs-muted{margin:8px 0 0}
+.rs-fr-result>.rs-callout{margin:12px 0 0}
+.rs-fr-busy{display:flex;align-items:flex-start;gap:8px}
+.rs-fr-busy>svg{flex:none;margin-top:-1px;animation:rs-spin .8s linear infinite}
+.rs-fr-busy>span{min-width:0}
+.rs-fr-line{flex-wrap:wrap;align-content:center;gap:0 10px}
+.rs-fr-line>.rs-line-body{flex:1 1 0}
+.rs-fr-bic{flex:none;display:flex;width:22px;height:22px;color:var(--ink)}
+.rs-fr-bic svg{display:block;width:22px;height:22px}
+.rs-fr-line>.rs-line-dot.ok svg{display:block}
+.rs-fr-line>.rs-line-meta{flex:none;min-width:26px;white-space:nowrap}
+.rs-fr-line>.rs-line-sub{flex:0 0 100%;box-sizing:border-box;padding:0 0 4px 32px}
+/* a repaint while typing swaps the rows in place: they rise only on their first showing */
+.rs-fr-still>*{animation:none}
+/* buttons */
+.rs-row.rs-fr-two{margin-top:16px}
+.rs-fr-two>.rs-btn{flex:1 1 0;padding:0 4px;gap:6px}
+.rs-fr-two>.rs-btn:only-child{font-size:var(--fs-m);gap:8px}
+.rs-btn.rs-fr-tonal:not(:disabled):not([aria-disabled="true"]){background:var(--tint);color:var(--green);border-color:transparent}
+@media(hover:hover){.rs-btn.rs-fr-tonal:not(:disabled):not([aria-disabled="true"]):hover{background:var(--tint-h);transform:translateY(-1px);box-shadow:var(--sh-lift)}}
+.rs-row.rs-three.rs-fr-acts{display:flex;flex-wrap:wrap}
+.rs-row.rs-three.rs-fr-acts>.rs-btn{flex:1 1 0;min-width:84px;min-height:60px;padding:0 2px;flex-direction:column;gap:4px;white-space:nowrap}
+.rs-fr-result .rs-btn svg,.rs-fr-acts svg{display:block;width:20px;height:20px;margin:0;transform-origin:center}
+/* their icons move only while the button is pointed at or focused */
+/* "Replace N matches in …?" */
+.rs-fr-ask .rs-callout-h{display:flex;align-items:flex-start;gap:8px;margin:0;line-height:20px;overflow-wrap:anywhere}
+.rs-fr-ask .rs-callout-h>svg{margin:0}
+.rs-fr-ask>div{flex:1 1 auto}
+.rs-fr-askline{margin-top:6px}
+.rs-fr-ask .rs-muted{margin:4px 0 0;color:inherit}
+.rs-fr-ask .rs-btn{gap:8px}
+/* help */
+.rs-fr-help{margin:4px 0 0}
+.rs-fr-result:has(>.rs-line:last-child)+.rs-fr-help{margin-top:0}
+.rs-fr-help>summary{display:flex;width:fit-content;gap:8px}
+.rs-fr-help>summary::after{content:none}
+.rs-fr-help>summary>svg{flex:none;transition:transform .16s}
+.rs-fr-help[open]>summary{margin-bottom:0}
+.rs-fr-help[open]>summary>svg{transform:rotate(180deg)}
+.rs-fr-help>p{margin:4px 0 0;padding:0;background:none;border-radius:0;overflow-wrap:anywhere}
+/* narrow windows: the three buttons (and Save / Undo) still fit on one line */
+@media (max-width:420px){.rs-row.rs-three.rs-fr-acts>.rs-btn{min-width:76px;padding:0;font-size:var(--fs-xs)}.rs-fr-two>.rs-btn{padding:0 2px}.rs-fr-rep::placeholder{font-size:var(--fs-xs)}}
+@media (max-height:560px){.rs-row.rs-three.rs-fr-acts>.rs-btn{min-height:var(--hp)}.rs-fr-acts>.rs-btn>svg{display:none}}
+@media (forced-colors:active){.rs-fr-help>p{border:0}}
+`);
+  // Icon + label inside a button. The label has its own span, so a later text
+  // swap ("Replacing…") keeps the icon; the button's textContent stays exactly
+  // the label (the busy lock and the focus restore match on it).
+  function frBtn(b, d, motion) {
+    var t = b.textContent;
+    b.textContent = "";
+    b.insertAdjacentHTML("afterbegin", icPath(d, 20, 1.7, motion ? 'class="' + motion + '"' : ""));
+    b.appendChild(el("span", "rs-fr-lbl", t));
+    return b;
+  }
+  function frLabel(b, t) {
+    var l = b.querySelector(".rs-fr-lbl");
+    if (l) l.textContent = t; else b.textContent = t;
+  }
+  // A result row: lineRow's markup with the section's icon in front, the mark
+  // moved next to the count, and the reason on its own line below.
+  function frRow(mark, title, meta, sub) {
+    var row = lineRow(mark, null, title, meta, sub);
+    row.className += " rs-fr-line";
+    var i = ["First Message", "Objective", "Response Guidelines", "Conversation Script", "FAQs"].indexOf(title === "Opening line" ? "First Message" : title);
+    var ic = el("span", "rs-fr-bic"); ic.setAttribute("aria-hidden", "true");
+    ic.innerHTML = i < 0 ? IC.doc : IC.secs[i];
+    var dot = row.querySelector(".rs-line-dot"), why = row.querySelector(".rs-line-sub");
+    row.insertBefore(ic, dot);
+    if (mark === "•") row.removeChild(dot);
+    else {
+      if (mark === "✓") dot.innerHTML = IC.tick.replace(/width="24" height="24"/, 'width="20" height="20"');
+      row.insertBefore(dot, row.querySelector(".rs-line-meta"));
+    }
+    if (why) row.appendChild(why);
+    return row;
+  }
+
   function renderFindReplace() {
     ++opGen; // supersede any in-flight panel refresh
     freshPanel("Find & replace — 5 buckets");
@@ -8000,30 +8840,35 @@
     var findIn = mkInput("Find…");
     var repIn = mkInput("Replace with… (leave blank to just find)");
     findIn.setAttribute("aria-label", "Find"); repIn.setAttribute("aria-label", "Replace with");
+    repIn.className += " rs-fr-rep";
 
     // Cmd+F-style: the match counter and ▲ ▼ sit on the Find field's own row.
-    var findRow = el("div", "rs-findrow");
+    var findRow = el("div", "rs-findrow rs-fr-row");
     var counter = el("span", "rs-counter", "");
     counter.setAttribute("aria-live", "polite");
     var prevBtn = el("button", "rs-iconbtn", "▲"); prevBtn.title = "Previous match (Shift+Enter)"; prevBtn.setAttribute("aria-label", "Previous match");
     var nextBtn = el("button", "rs-iconbtn", "▼"); nextBtn.title = "Next match (Enter)"; nextBtn.setAttribute("aria-label", "Next match");
     var nav = el("div", "rs-findnav");
     prevBtn.innerHTML = IC.up; nextBtn.innerHTML = IC.down;
-    nav.appendChild(counter); nav.appendChild(prevBtn); nav.appendChild(nextBtn);
-    findRow.appendChild(findIn); findRow.appendChild(nav);
+    nav.appendChild(prevBtn); nav.appendChild(nextBtn);
+    var findBox = el("div", "rs-fr-box");
+    findBox.appendChild(findIn); findBox.appendChild(counter);
+    findRow.appendChild(findBox); findRow.appendChild(nav);
     panel.appendChild(fieldRow("Find", findRow));
     panel.appendChild(fieldRow("Replace", repIn));
 
-    var optRow = el("div", "rs-opts");
+    var optRow = el("div", "rs-opts rs-fr-opts");
     var mc = mkCheck("Match case");
     var ww = mkCheck("Whole word");
     optRow.appendChild(mc.wrap); optRow.appendChild(ww.wrap);
     panel.appendChild(optRow);
 
-    var result = el("div", "rs-result");
+    var result = el("div", "rs-result rs-fr-result");
     panel.appendChild(result);
 
-    var hint = whatsThis("How does Find work?", "Searches live as you type — matches highlight yellow, the current one orange. Enter / Shift+Enter jump between them. Variable chips are skipped — Find and Replace never touch them. Replace all shows how many matches it will change and asks first; right after, Undo replace puts the fields back. For big changes, export a backup first.");
+    var hint = whatsThis("How does Find work?", "Searches live as you type: matches highlight yellow, the current one orange. Enter / Shift+Enter jump between them. Variable chips are skipped. Find and Replace never touch them. Replace all shows how many matches it will change and asks first; right after, Undo replace puts the fields back. For big changes, export a backup first.");
+    hint.className += " rs-fr-help";
+    hint.querySelector("summary").insertAdjacentHTML("beforeend", IC.down);
     panel.appendChild(hint);
 
     function opts() { return { matchCase: mc.input.checked, wholeWord: ww.input.checked }; }
@@ -8042,30 +8887,44 @@
     nextBtn.addEventListener("click", function () { if (_findRanges.length) { stepFind(1); updateCounter(); } });
     updateCounter();
 
-    function setResult(headText, empty) {
-      result.innerHTML = "";
-      if (headText) result.appendChild(el("div", empty ? "rs-result-empty" : "rs-result-h", headText));
+    function setResult(headText, empty, busy) {   // busy: a spinner in front (look only)
+      result.classList.toggle("rs-fr-still", !!result.querySelector(".rs-line"));
+      result.innerHTML = ""; result._ppEnd = false;
+      if (!headText) return;
+      var h = el("div", empty ? "rs-result-empty" : "rs-result-h", busy ? null : headText);
+      if (busy) { h.className += " rs-fr-busy"; h.innerHTML = IC.spin; h.appendChild(el("span", null, headText)); }
+      result.appendChild(h);
     }
+
+    // A replace / undo ended. Its report keeps the page from being handed to a
+    // newer PromptPort while it is on screen; if this Find screen was left
+    // meanwhile it is kept for that case (see holdWhile at the end).
+    function ended(left) {
+      result._ppEnd = true;
+      _frLeft = UI.card && UI.card.contains(result) ? null : left;
+      if (_frLeft && left.moved) toast(left.what + " stopped: another bot was opened. Go back to the first bot and check its fields.", null, "info");
+    }
+    function endText(what, text, empty, moved) { setResult(text, empty); ended({ what: what, text: text, empty: empty, moved: moved }); }
 
     function renderCounts(res) {
       if (res && res.offPrompt && !res.searched) {
         setResult(res.notOpened === "busy" ? ppBusyText()
-          : res.notOpened ? "Couldn't open the Prompt section — open it, then search again."
-          : isTwoField() ? "The Prompt section isn't open — press Find to search it (PromptPort opens it, then comes back here)."
-          : "The Prompt section isn't open — press Find to open it and search there.", true);
+          : res.notOpened ? "Couldn't open the Prompt section. Open it, then search again."
+          : isTwoField() ? "The Prompt section isn't open. Press Find to search it (PromptPort opens it, then comes back here)."
+          : "The Prompt section isn't open. Press Find to open it and search there.", true);
         return;
       }
       if (!res || !res.total) { setResult("No matches.", true); return; }
       setResult(plural(res.total, "match", "matches") + " in " + (isTwoField() ? plural(res.per.length, "field", "fields") : plural(res.per.length, "bucket", "buckets")) + ":");
-      res.per.forEach(function (p, i) { result.appendChild(lineRow(i % 2 ? "○" : "•", null, p.title, p.count + "×")); });
+      res.per.forEach(function (p) { result.appendChild(frRow("•", p.title, p.count + "×")); });
       if (!res.supported) {
         result.appendChild(callout("warn", null, "Counts are accurate, but this browser can't highlight matches on the page."));
       } else if (res.boxNav) {
-        result.appendChild(el("div", "rs-muted", "These are plain text boxes, so matches aren't highlighted — the arrow buttons select each one in its box."));
+        result.appendChild(el("div", "rs-muted", "These are plain text boxes, so matches aren't highlighted. The arrow buttons select each one in its box."));
       } else if (res.unpainted) {
         result.appendChild(el("div", "rs-muted", plural(res.unpainted, "match is", "matches are") + " inside a plain text box, which can't be highlighted."));
       }
-      if (res.searched) result.appendChild(el("div", "rs-muted", "Found on the Prompt section — open it to see the matches highlighted."));
+      if (res.searched) result.appendChild(el("div", "rs-muted", "Found on the Prompt section. Open it to see the matches highlighted."));
     }
 
     // explicit = the Find button / Enter (may open the Prompt section on the new layout).
@@ -8075,7 +8934,7 @@
       var q = findIn.value;
       if (!q.trim()) {
         if (explicit === true && !q.length) { setResult("Type something to find first.", true); clearHighlights(); updateCounter(); try { findIn.focus(); } catch (e) {} return; }
-        if (q.length) { setResult("Type a word or phrase — spaces alone aren't searched.", true); clearHighlights(); updateCounter(); return; } setResult(""); clearHighlights(); updateCounter(); return; }
+        if (q.length) { setResult("Type a word or phrase. Spaces alone aren't searched.", true); clearHighlights(); updateCounter(); return; } setResult(""); clearHighlights(); updateCounter(); return; }
       var fo = opts(); if (explicit === true) fo.navigate = true;
       runExclusive(function () { return findAll(q, fo); }).then(function (res) {
         if (!findIn.isConnected) { if (currentTab !== "find") clearHighlights(); return; }
@@ -8106,7 +8965,7 @@
     ww.input.addEventListener("change", doFind);
 
     var row = el("div", "rs-row");
-    var findBtn = mkBtn("Find", primaryBtn(), function () { doFind(true); });
+    var findBtn = frBtn(mkBtn("Find", primaryBtn(), function () { doFind(true); }), IC_D.find, "rs-fr-seek");
     // After a replace / undo: search again so the counter and highlights match
     // the page — without wiping the replace report in the result area.
     function quietRefresh(q, o) {
@@ -8131,37 +8990,42 @@
       if (findTimer) { clearTimeout(findTimer); findTimer = null; }   // a pending live search must not overwrite the replace result
       if (typeof ppBusy === "function" && ppBusy()) { toast(BUSY_MSG, null, "info"); return; }
       var o = opts(), r = repIn.value;
-      if (r === q && o.matchCase) { setResult("The replacement is the same as the text — nothing would change.", true); return; }
+      if (r === q && o.matchCase) { setResult("The replacement is the same as the text. Nothing would change.", true); return; }
       var at = { botId: pageBotId(), pageKey: pageKeyNow() };
-      repBtn.disabled = true; repBtn.textContent = "Counting…";
-      setResult("Counting matches…", true);
+      repBtn.disabled = true; frLabel(repBtn, "Counting…");
+      setResult("Counting matches…", true, true);
       runExclusive(function () { return findAll(q, { matchCase: o.matchCase, wholeWord: o.wholeWord, navigate: true }); }).then(function (res) {
-        repBtn.disabled = false; repBtn.textContent = "Replace all";
+        repBtn.disabled = false; frLabel(repBtn, "Replace all");
         if (!findIn.isConnected) return;
         restored = false; updateCounter();
         if (res && res.offPrompt && !res.searched) { renderCounts(res); return; }
-        if (!res || !res.total) { setResult("No matches — nothing to replace.", true); return; }
+        if (!res || !res.total) { setResult("No matches. Nothing to replace.", true); return; }
         showConfirm(q, r, o, res, at);
-      }).catch(function () { repBtn.disabled = false; repBtn.textContent = "Replace all"; setResult("Couldn't count the matches — try again.", true); });
+      }).catch(function () { repBtn.disabled = false; frLabel(repBtn, "Replace all"); setResult("Couldn't count the matches. Try again.", true); });
     });
+    frBtn(ppJob(repBtn), IC_D.swap, "rs-fr-idle");
     function showConfirm(q, r, o, res, at) {
       setResult("");
       var names = res.per.map(function (p) { return p.title; });
       var body = el("div");
-      body.appendChild(el("div", null, r ? "“" + q + "” → “" + r + "”" : "“" + q + "” → removed (the Replace box is empty)"));
+      body.appendChild(el("div", "rs-fr-askline", r ? "“" + q + "” → “" + r + "”" : "“" + q + "” → removed (the Replace box is empty)"));
       body.appendChild(el("div", "rs-muted", "Right after, an Undo replace button can put the fields back (as long as you haven't edited them since)."));
-      if (res.total >= 2000) body.appendChild(el("div", "rs-muted", "That's a lot of matches — the page may pause for a few seconds while it writes."));
-      var brow = el("div", "rs-row");
-      var go = el("button", "rs-btn rs-btn-primary", "Replace");
-      var no = el("button", "rs-btn rs-btn-ghost", "Cancel");
+      if (res.total >= 2000) body.appendChild(el("div", "rs-muted", "That's a lot of matches. The page may pause for a few seconds while it writes."));
+      var brow = el("div", "rs-row rs-fr-two");
+      var go = frBtn(ppJob(el("button", "rs-btn rs-btn-primary", "Replace")), IC_D.swap, "rs-fr-idle");
+      var no = frBtn(el("button", "rs-btn rs-btn-ghost", "Cancel"), IC_D.cross);
       brow.appendChild(go); brow.appendChild(no); body.appendChild(brow);
       confirmBox = callout("warn", "Replace " + plural(res.total, "match", "matches") + " in " + listNames(names) + "?", body);
+      confirmBox.className += " rs-fr-ask";
+      confirmBox.setAttribute("role", "group"); confirmBox.setAttribute("aria-label", "Confirm replace");
+      var askHead = confirmBox.querySelector(".rs-callout-h");
+      askHead.insertBefore(confirmBox.firstChild, askHead.firstChild);   // the sign sits on the question's line
       result.appendChild(confirmBox);
-      no.addEventListener("click", function () { confirmBox = null; setResult("Cancelled — nothing was changed.", true); try { repBtn.focus(); } catch (e) {} });
+      no.addEventListener("click", function () { confirmBox = null; setResult("Cancelled. Nothing was changed.", true); try { repBtn.focus(); } catch (e) {} });
       go.addEventListener("click", function () {
         if (go.disabled) return;
-        if (findIn.value !== q || repIn.value !== r || !sameOpts(opts(), o)) { confirmBox = null; setResult("The boxes changed — press Replace all again.", true); return; }
-        if (!backupIsHere(at)) { confirmBox = null; setResult("This is a different bot now — press Replace all again.", true); return; }
+        if (findIn.value !== q || repIn.value !== r || !sameOpts(opts(), o)) { confirmBox = null; setResult("The boxes changed. Press Replace all again.", true); return; }
+        if (!backupIsHere(at)) { confirmBox = null; setResult("This is a different bot now. Press Replace all again.", true); return; }
         confirmBox = null;
         doReplace(q, r, o, at);
       });
@@ -8171,90 +9035,114 @@
     // Step 2 — write, then report per field (nothing "done" until the page took it).
     function runUndoReplace(rs, repAt, ubtn) {
       if (ubtn.disabled) return;
-      if (!backupIsHere(repAt)) { toast("This replace was made on another bot — open that bot to undo it.", null, "info"); return; }
-      ubtn.disabled = true; ubtn.textContent = "Undoing…";
-      if (typeof ppLock === "function" && !ppLock("replace")) { ubtn.disabled = false; ubtn.textContent = "Undo replace"; toast(BUSY_MSG, null, "info"); return; }
-      runExclusive(function () { return undoReplaceAll(rs); }).then(function (us) {
+      if (!backupIsHere(repAt)) { toast("This replace was made on another bot. Open that bot to undo it.", null, "info"); return; }
+      var savedSince = rs.saves !== _dockSaves || !!(_dockDirty.find && _dockDirty.find.seen && dockPageUnsaved() === false);   // the replaced text was saved: undoing it is a new change
+      ubtn.disabled = true; frLabel(ubtn, "Undoing…");
+      if (typeof ppLock === "function" && !ppLock("replace")) { ubtn.disabled = false; frLabel(ubtn, "Undo replace"); toast(BUSY_MSG, null, "info"); return; }
+      runExclusive(function () { return undoReplaceAll(rs, repAt); }).then(function (us) {
         function names(a) { return a.map(function (u) { return u.title; }).join(", "); }
         var changed = us.filter(function (u) { return u.changed; });
-        var ubad = us.filter(function (u) { return !u.ok && !u.changed; });
+        var ubad = us.filter(function (u) { return !u.ok && !u.changed; }), umoved = ubad.some(function (u) { return u.moved; });
         var done = us.filter(function (u) { return u.ok; });
         var msg = [];
-        if (changed.length) msg.push("The field was edited after the replace — undo skipped for: " + names(changed) + " (your edits are kept).");
-        if (ubad.length) msg.push("Couldn't undo in: " + names(ubad) + " — click into the field once, then press Undo replace again.");
-        if (!msg.length) msg.push("Replace undone — the fields are back as they were.");
+        if (changed.length) msg.push("The field was edited after the replace. Undo skipped for: " + names(changed) + " (your edits are kept).");
+        if (umoved) msg.push("Another bot was opened, so these were not put back: " + names(ubad) + ". Nothing was written there. Go back to the first bot and check its fields.");
+        else if (ubad.length) msg.push("Couldn't undo in: " + names(ubad) + ". Click into the field once, then press Undo replace again.");
+        if (!msg.length) msg.push("Replace undone. The fields are back as they were.");
         else if (done.length) msg.unshift("Undone in: " + names(done) + ".");
+        if (!umoved && done.length && !backupIsHere(repAt)) msg.push("Another bot is open now. This was done on the first bot. Go back to it and check it.");
         if (!ubad.length && _lastReplace && _lastReplace.rs === rs) _lastReplace = null;   // nothing left to undo
-        setResult(msg.join(" "), !!(changed.length || ubad.length));
+        // Every field is back as it was, and that was the saved text: nothing left to save.
+        if (!ubad.length && !changed.length && !rs.wasDirty && !savedSince) dockDirty("find", false);
+        else if (done.length) dockDirty("find", true, repAt);
+        endText("Undo", msg.join(" "), !!(changed.length || ubad.length), umoved);
         quietRefresh(findIn.value, opts());
-      }).catch(function () { setResult("Undo failed.", true); }).then(function () { if (typeof ppUnlock === "function") ppUnlock("replace"); });
+      }).catch(function () { endText("Undo", "Undo failed.", true); }).then(function () { if (typeof ppUnlock === "function") ppUnlock("replace"); });
     }
     function doReplace(q, r, o, repAt) {
       // Shared busy lock (an import / export / Magic Port is running → wait).
       if (typeof ppLock === "function" && !ppLock("replace")) { toast(BUSY_MSG, null, "info"); return; }
-      repBtn.disabled = true; repBtn.textContent = "Replacing…";
-      setResult("Replacing…", true);
-      setLinks(false);   // a new activity started
+      repBtn.disabled = true; frLabel(repBtn, "Replacing…");
+      setResult("Replacing…", true, true);
       function onStep(title, i, n) {
         if (!result.isConnected) return;
-        setResult("Replacing in " + title + (n > 1 ? " (field " + (i + 1) + " of " + n + ")" : "") + "… a long prompt can take a few seconds.", true);
+        setResult("Replacing in " + title + (n > 1 ? " (field " + (i + 1) + " of " + n + ")" : "") + "… a long prompt can take a few seconds.", true, true);
       }
-      runExclusive(function () { return replaceAllBuckets(q, r, o, onStep); }).then(function (rs) {
+      runExclusive(function () { return replaceAllBuckets(q, r, o, onStep, repAt); }).then(function (rs) {
         if (typeof ppUnlock === "function") ppUnlock("replace");
-        var tot = 0; rs.forEach(function (x) { if (x.ok) tot += x.n; });   // only what the page took
-        var bad = rs.filter(function (x) { return !x.ok; });
-        setResult(rs.notOpened ? (rs.notOpened === "busy" ? ppBusyText() : "Couldn't open the Prompt section — open it, then replace again.")
-          : !rs.length ? "Nothing to replace — the matches are gone (the page changed). Search again."
-          : tot && !bad.length ? "Replaced " + plural(tot, "occurrence", "occurrences") + ":"
-          : tot ? "Replaced " + plural(tot, "occurrence", "occurrences") + " — but not in every field:"
-          : "Nothing was replaced:", !tot || !!bad.length);
-        rs.forEach(function (x) {
-          result.appendChild(lineRow(!x.ok ? "✕" : (x.warn ? "!" : "✓"), null, x.title, x.n + "×", x.ok ? (x.warn || "") : replaceWhyText(x)));
-        });
-        if (bad.length) result.appendChild(el("div", "rs-muted", "The match counter is up to date. Fix what's noted above, then press Replace all again."));
-        var canUndo = rs.some(function (x) { return x.undo; });
-        if (tot || canUndo) {
-          if (tot) setLinks(true);
-          result.appendChild(el("div", "rs-muted", tot ? (isPoc() ? "Review the boxes, then press Save changes on the page — or Undo replace to put them back."
-              : "Review the fields, then Save — or Undo replace to put them back. (Replace edits the stored text; a variable chip keeps its own name.)")
-            : "A field changed anyway — Undo replace puts it back as it was."));
-          var srow = el("div", "rs-row");
-          if (tot && !isPoc()) {   // POC: PromptPort never saves — no button that only reminds
-            var sbtn = el("button", "rs-btn rs-btn-primary", "Save on page");
-            sbtn.addEventListener("click", saveToDash5);
-            srow.appendChild(sbtn);
-          }
-          var ubtn = el("button", "rs-btn rs-btn-ghost", "Undo replace");
-          _lastReplace = { rs: rs, repAt: repAt, tot: tot };   // still offered after a tab switch / reopen
-          ubtn.addEventListener("click", function () { runUndoReplace(rs, repAt, ubtn); });
-          srow.appendChild(ubtn); result.appendChild(srow);
-        }
-        repBtn.disabled = false; repBtn.textContent = "Replace all";
+        showReplaced(rs, repAt);
+        repBtn.disabled = false; frLabel(repBtn, "Replace all");
         quietRefresh(q, o);   // counter + highlights match the page again (partial or failed writes leave matches)
       }).catch(function () {
         if (typeof ppUnlock === "function") ppUnlock("replace");
-        repBtn.disabled = false; repBtn.textContent = "Replace all";
-        setResult("Replace failed — your text may be unchanged; check the fields.", true);
+        repBtn.disabled = false; frLabel(repBtn, "Replace all");
+        endText("Replace", "Replace failed. Your text may be unchanged. Check the fields.", true);
         quietRefresh(q, o);
       });
     }
+    // again: the same report, shown when Find is opened after it was missed.
+    function showReplaced(rs, repAt, again) {
+        var tot = 0; rs.forEach(function (x) { if (x.ok) tot += x.n; });   // only what the page took
+        var bad = rs.filter(function (x) { return !x.ok; });
+        setResult(rs.notOpened ? (rs.notOpened === "busy" ? ppBusyText() : "Couldn't open the Prompt section. Open it, then replace again.")
+          : !rs.length ? "Nothing to replace: the matches are gone (the page changed). Search again."
+          : tot && !bad.length ? "Replaced " + plural(tot, "occurrence", "occurrences") + ":"
+          : tot ? "Replaced " + plural(tot, "occurrence", "occurrences") + ", but not in every field:"
+          : "Nothing was replaced:", !tot || !!bad.length);
+        rs.forEach(function (x) {
+          result.appendChild(frRow(!x.ok ? "✕" : (x.warn ? "!" : "✓"), x.title, x.n + "×", x.ok ? (x.warn || "") : replaceWhyText(x)));
+        });
+        if (bad.length) result.appendChild(el("div", "rs-muted", "The match counter is up to date. Fix what's noted above, then press Replace all again."));
+        var canUndo = rs.some(function (x) { return x.undo; }), wasMoved = bad.some(function (x) { return x.why === "moved"; }), saveLine = null;
+        if (tot || canUndo) {
+          // POC has no Save button here, so it keeps the reminder.
+          if (!tot) result.appendChild(el("div", "rs-muted", "A field changed anyway. Undo replace puts it back as it was."));
+          else saveLine = result.appendChild(el("div", "rs-muted"));
+          var srow = el("div", "rs-row rs-fr-two");
+          if (tot && !isPoc()) {   // POC: PromptPort never saves — no button that only reminds
+            var sbtn = frBtn(ppJob(el("button", "rs-btn rs-btn-primary rs-fr-tonal", "Save on page")), IC_D.save, "rs-fr-idle");
+            sbtn.addEventListener("click", function () {
+              if (!backupIsHere(repAt)) { toast("This replace was made on another bot. Open that bot to save it.", null, "info"); return; }
+              saveToDash5();
+            });
+            srow.appendChild(sbtn);
+          }
+          var ubtn = frBtn(ppJob(el("button", "rs-btn rs-btn-ghost rs-fr-tonal", "Undo replace")), IM_UNDO, "rs-fr-turn");
+          _lastReplace = { rs: rs, repAt: repAt, tot: tot };   // still offered after a tab switch / reopen
+          if (!again) {
+            rs.wasDirty = dockIsDirty("find"); rs.saves = _dockSaves;
+            dockDirty("find", true, repAt);
+          }
+          ubtn.addEventListener("click", function () { runUndoReplace(rs, repAt, ubtn); });
+          srow.appendChild(ubtn); result.appendChild(srow);
+          if (saveLine && (wasMoved || !repAt)) saveLine.remove();   // a stop is told on the field's own line
+          else if (saveLine) ppAboutBot(saveLine, repAt, isPoc() ? "Review the boxes, then press Save changes on the page, or Undo replace to put them back." : "");
+        }
+        ended({ what: "Replace", rs: rs, repAt: repAt, moved: wasMoved });
+    }
     // A replace made earlier on this bot can still be undone after the panel was
     // closed or another tab was opened.
-    if (_lastReplace && backupIsHere(_lastReplace.repAt)) {
+    var left = _frLeft;
+    _frLeft = null;
+    if (left && left.told) {   // only when a newer PromptPort waits for this page
+      if (left.rs) showReplaced(left.rs, left.repAt, true); else endText(left.what, left.text, left.empty);
+    } else if (_lastReplace && backupIsHere(_lastReplace.repAt)) {
       var lr = _lastReplace;
       setResult("Last replace: " + plural(lr.tot, "occurrence", "occurrences") + " replaced.");
-      var lrow = el("div", "rs-row");
-      var lbtn = el("button", "rs-btn rs-btn-ghost", "Undo replace");
+      var lrow = el("div", "rs-row rs-fr-two");
+      var lbtn = frBtn(ppJob(el("button", "rs-btn rs-btn-ghost rs-fr-tonal", "Undo replace")), IM_UNDO, "rs-fr-turn");
       lbtn.addEventListener("click", function () { runUndoReplace(lr.rs, lr.repAt, lbtn); });
       lrow.appendChild(lbtn); result.appendChild(lrow);
+      result._ppEnd = true;
     }
     var clearBtn = mkBtn("Clear", secondaryBtn(), function () {
       clearHighlights(); findIn.value = ""; repIn.value = ""; _findState = null; confirmBox = null; setResult(""); updateCounter();
       try { findIn.focus(); } catch (e) {}
     });
+    frBtn(clearBtn, IC_D.cross);
     clearBtn.title = "Empty the Find and Replace boxes (the page isn't changed)";
 
-    row.className = "rs-row rs-three";
+    row.className = "rs-row rs-three rs-fr-acts";
     row.appendChild(findBtn); row.appendChild(repBtn); row.appendChild(clearBtn);
     footer().appendChild(row);
 
@@ -8268,41 +9156,6 @@
     if (o.__cls) el.className = o.__cls;
     Object.keys(o).forEach(function (k) { if (k !== "__cls") el.style[k] = o[k]; });
   }
-
-  // ---- popup / toolbar messaging -----------------------------------------
-  chrome.runtime.onMessage.addListener(function (req, sender, sendResponse) {
-    if (!req || !req.type) return;
-    if (req.type === "get-status") {
-      askInterceptorForLatest();
-      // Outside the dashboard app (e.g. another page of the panel host): no UI here.
-      if (!ppInApp()) { sendResponse({ ok: false, offApp: true, sections: [] }); return true; }
-      // Lightweight, side-effect-free check: which buckets have an editor on the
-      // page right now. Does NOT expand or copy (copying needs a real click).
-      var found;
-      try {
-        if (isTwoField()) {
-          var gm = twoFieldEditors();
-          found = [{ title: tFM(), found: !!gm.fm }, { title: tMP(), found: !!gm.mp }];
-        } else {
-          found = window.PPExtract.sectionEditors().map(function (m) {
-            return { title: m.title, found: !!m.el };
-          });
-        }
-      } catch (e) { found = []; }
-      sendResponse({ ok: true, sections: found });
-      return true;
-    }
-    // The real copy needs the page's user activation, which a popup message does
-    // NOT carry. So the popup never copies directly — it opens the on-page panel
-    // and the user clicks Download there, guaranteeing a genuine copy.
-    if (req.type === "open-panel") {
-      if ((!ppInApp() || !ppPanelOn()) && !_mpRun) { sendResponse({ ok: false, offApp: true }); return true; }
-      ensureUI(); ppShowHost(true);
-      openPanel();
-      sendResponse({ ok: true });
-      return true;
-    }
-  });
 
   // ==========================================================================
   //  POST-CALL ANALYSIS KEYS — Export / Import (v5.1.0)
@@ -8377,6 +9230,22 @@
     }
     return null;
   }
+  // The card's Save was pressed and Ringg hasn't answered yet. The page itself may
+  // show no sign of a running Save, so the press is noted; after 8 s it no longer counts.
+  var _akSavePress = null;   // { at, before }: when, and the messages on screen then
+  document.addEventListener("click", function (e) {
+    try {
+      var b = e.target && e.target.closest && e.target.closest("button");
+      if (!b || akNorm(b.textContent) !== "Save" || akPlatform() !== "ringg") return;
+      var rb = akRinggBox();
+      if (rb && akRinggSave(rb.box) === b) _akSavePress = { at: Date.now(), before: akD().toastSnapshot() };
+    } catch (x) {}
+  }, true);
+  function akRinggSaving() {
+    var p = _akSavePress, d = akD();
+    if (p && (Date.now() - p.at > 8000 || d.freshToastTexts(p.before).some(function (t) { return d.TOAST_FAIL.test(t) || /sav|updat|success/i.test(t); }))) p = _akSavePress = null;
+    return !!p;
+  }
   // Rezolv: the analysis section + its keys (Magic Port's reader).
   function akRezolvRoot() { return document.querySelector('section[aria-label="Post-call analysis editor"]'); }
   function akRezolvAddRow() {
@@ -8395,7 +9264,6 @@
     return out;
   }
   function akRead() { return akPlatform() === "rezolv" ? akRezolvRead() : akRinggRead(); }
-  function akOnPage() { return akPlatform() === "rezolv" ? !!akRezolvAddRow() : !!akRinggBox(); }
 
   // ---- the generic file -----------------------------------------------------
   function akBuildFile(keys) {
@@ -8413,10 +9281,10 @@
   // Parse + check an imported file: { keys, source } or { error }.
   function akParse(text) {
     var j;
-    try { j = JSON.parse(String(text || "").replace(/^\uFEFF/, "")); } catch (e) { return { error: "This post-call analysis keys file is damaged — export it again.", badJson: true }; }
+    try { j = JSON.parse(String(text || "").replace(/^\uFEFF/, "")); } catch (e) { return { error: "This post-call analysis keys file is damaged. Export it again.", badJson: true }; }
     if (!j || j.format !== AK_MARK) return { notOurs: true };
-    if (!Array.isArray(j.keys)) return { error: "This post-call analysis keys file is damaged — export it again." };
-    if (j.keys.length > AK_MAX) return { error: "The file lists " + j.keys.length + " keys — more than " + AK_MAX + "; it was not imported." };
+    if (!Array.isArray(j.keys)) return { error: "This post-call analysis keys file is damaged. Export it again." };
+    if (j.keys.length > AK_MAX) return { error: "The file lists " + j.keys.length + " keys, more than " + AK_MAX + ". It was not imported." };
     var keys = [], seen = Object.create(null), bad = 0, long = 0, dups = [];
     j.keys.forEach(function (k) {
       // control + invisible format characters out, but ZWJ / ZWNJ stay (Indic scripts need them); spaces collapsed
@@ -8443,7 +9311,7 @@
       return new RegExp("(^|[\\/\\\\])" + AK_FILE.replace(/\./g, "\\.") + "$", "i").test(n) && !/(^|[\/\\])__MACOSX[\/\\]/i.test(n);
     });
     if (!hits.length) return null;
-    if (hits.length > 1) return { error: "This ZIP holds more than one post-call analysis keys file — export it again." };
+    if (hits.length > 1) return { error: "This ZIP holds more than one post-call analysis keys file. Export it again." };
     var parsed = akParse(hits[0].text);
     if (parsed.notOurs) return null;   // same file name, not our file: an ordinary ZIP
     // unreadable JSON in a ZIP that also holds other files (a prompt / Magic Port
@@ -8481,7 +9349,7 @@
     var first = (text.split(/\r?\n/)[0] || "");
     var sep = (first.split(";").length > first.split(",").length) ? ";" : ",";
     var raw = akCsvRows(text, sep);
-    if (raw.unclosed) return { error: "The CSV has a quote (\") that never closes — fix it in the sheet and save it as CSV again." };
+    if (raw.unclosed) return { error: "The CSV has a quote (\") that never closes. Fix it in the sheet and save it as CSV again." };
     var rows = raw.filter(function (r) { return r.some(function (x) { return String(x).trim() !== ""; }); });
     if (!rows.length) return { notKeys: true };
     var head = rows[0].map(function (h) { return akNorm(h).toLowerCase().replace(/^\uFEFF/, ""); });
@@ -8533,7 +9401,7 @@
     var rows = [], lines = text.split(/\r?\n/).filter(function (l) { return l.trim() && !/^\s*#{1,6}\s/.test(l); });
     if (lines.some(function (l) { return !/^\s*\|/.test(l); })) return { notKeys: true };
     // exactly one table: a second one's header row would become a key
-    if (lines.filter(function (l) { return /^[\s|:-]+$/.test(l) && /-/.test(l) && !/\|\s*[-\u2013\u2014]\s*\|/.test(l); }).length > 1) return { error: "That file holds more than one table — keep one table with name and type columns." };
+    if (lines.filter(function (l) { return /^[\s|:-]+$/.test(l) && /-/.test(l) && !/\|\s*[-\u2013\u2014]\s*\|/.test(l); }).length > 1) return { error: "That file holds more than one table. Keep one table with name and type columns." };
     lines.forEach(function (l) {
       var cells = l.trim().replace(/^\|/, "").replace(/([^\\])\|$/, "$1").split(/(?<!\\)\|/).map(function (c) {
         return c.trim().replace(/^`(.*)`$/, "$1").replace(/\\([|_*\[\]])/g, "$1");
@@ -8547,12 +9415,12 @@
     return t;
   }
   async function akReadTextFile(file) { var t = decodeImportBytes(new Uint8Array(await file.arrayBuffer())); return /^PK[\u0003\u0005]/.test(t) || looksBinary(t) ? { notKeys: true } : akParseText(t); }
-  var AK_TEXT_NOT_KEYS = "That file has no post-call analysis keys — use the .json or .zip from Export keys, a .csv like Download Sample, or a .md that holds only a table with name and type columns.";
+  var AK_TEXT_NOT_KEYS = "That file has no post-call analysis keys. Use the .json or .zip from Export keys, a .csv like Download Sample, or a .md that holds only a table with name and type columns.";
   async function akReadCsvFile(file) {
     var u8 = new Uint8Array(await file.arrayBuffer());
     return akParseCsv(decodeImportBytes(u8));
   }
-  var AK_CSV_NOT_KEYS = "That CSV isn't a post-call analysis keys file — its first row must name the columns, with at least name and type (use Download Sample).";
+  var AK_CSV_NOT_KEYS = "That CSV isn't a post-call analysis keys file: its first row must name the columns, with at least name and type (use Download Sample).";
 
   // ---- type mapping ----------------------------------------------------------
   // Rezolv keys: String, Number, Boolean, String[] (MagicPort's Dash5→Dash2 map).
@@ -8575,6 +9443,13 @@
     if (n === "string[]" || /\[\]$/.test(n)) return { value: "array", label: "Array" };
     if (AK_RINGG_TYPES[n]) return { value: n, label: AK_RINGG_TYPES[n] };
     return { value: "string", label: "String", note: "'" + t + "' → String (no matching type here)" };
+  }
+
+  // Another bot was opened while the import ran: the same card on both sites.
+  function akMovedOut(out) {
+    out.added = []; out.saved = "failed"; out.saveText = ""; out.withEdits = false; out.moved = true;
+    out.failed = ["Another bot was opened while the import ran. Nothing was written there. Go back to the first bot, check its keys, then import again."];
+    return out;
   }
 
   // ---- Ringg writer -----------------------------------------------------------
@@ -8603,8 +9478,8 @@
       if (n++ < 10) await akTurn(); else await akD().sleep(15);
     }
   }
-  async function akRinggSetType(f, want) {
-    var d = akD();
+  async function akRinggSetType(f, want, d, away) {
+    if (away()) return false;
     if (f.select && f.select.value !== want.value) {
       try {
         var setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
@@ -8630,7 +9505,7 @@
         })[0] || null;
       }, 2000, 120);
       if (opt) { d.clickEl(opt); await d.sleep(200); }
-      else { try { d.keyPress && d.keyPress(document.activeElement || document.body, "Escape"); } catch (e) {} }
+      else if (!away()) { try { d.keyPress && d.keyPress(document.activeElement || document.body, "Escape"); } catch (e) {} }
       var tr2 = akRinggAddRow(akRinggBox() && akRinggBox().box);
       return !!(tr2 && tr2.trigger && akNorm(tr2.trigger.textContent) === want.label);
     }
@@ -8655,14 +9530,18 @@
   // (or Remove all) right after a Save would be refused as "unsaved changes".
   var _akRinggSaved = null;   // { path, snap }
   var _akSeenToasts = typeof WeakSet === "function" ? new WeakSet() : null;
+  var _akPathNow = "", _akPathAt = 0;   // the path at the last look, and when it changed
   function akRinggWatchSave() {
+    if (location.pathname !== _akPathNow) { _akPathAt = _akPathNow ? Date.now() : 0; _akPathNow = location.pathname; }
     if (!_akSeenToasts || akPlatform() !== "ringg" || !akRinggBox()) return;
     [].slice.call(document.querySelectorAll('[data-sonner-toast], [role="status"], [class*="toast" i]')).forEach(function (t) {
       if (_akSeenToasts.has(t)) return;
       if (!/Advanced Analysis updated successfully/i.test(t.textContent || "")) return;
       _akSeenToasts.add(t);
       var snap = akRinggSnap();
-      if (snap) _akRinggSaved = { path: location.pathname, snap: snap };
+      // just after a move the message may be about the bot before: not kept for this one
+      if (snap && Date.now() - _akPathAt > 10000) _akRinggSaved = { path: location.pathname, snap: snap };
+      dockDirty("keys", false);   // Ringg has just confirmed its Save
     });
   }
   function akRinggUnsaved() {
@@ -8672,9 +9551,9 @@
       return akRinggSnap() === _akRinggSaved.snap ? "" : "the analysis card has changes since it was last saved (if you just pressed Save yourself, reload the page)";
     }
     var MP = window.MagicPort, data = latestAssistant && latestAssistant.data;
-    if (!MP || !MP._extract || !MP._extract.analysis || !data) return "the page's saved copy isn't available — reload the page and try again";
+    if (!MP || !MP._extract || !MP._extract.analysis || !data) return "the page's saved copy isn't available, reload the page and try again";
     var srv;
-    try { srv = MP._extract.analysis(data) || { prompt: "", keys: [] }; } catch (e) { return "the page's saved copy couldn't be read — reload the page and try again"; }
+    try { srv = MP._extract.analysis(data) || { prompt: "", keys: [] }; } catch (e) { return "the page's saved copy couldn't be read, reload the page and try again"; }
     var rb = akRinggBox(), card = rb && rb.box, ta = null, n = card;
     for (var i = 0; i < 6 && n && !ta; i++) { n = n.parentElement; ta = n && n.querySelector("textarea"); }
     var norm = function (t) { return String(t || "").replace(/\s+/g, " ").trim(); };
@@ -8690,56 +9569,80 @@
     }
     return "";
   }
-  async function akRinggImport(keys, src) {
-    var d = akD(), out = { added: [], present: [], failed: [], notes: [], saved: "none", saveText: "" };
-    if (!(await akRinggGoto())) { out.failed.push("Couldn't open Advanced Analysis on this bot."); return out; }
+  async function akRinggImport(keys, src, at) {
+    // at: the bot Import was pressed on. Once the page shows another one, nothing
+    // is typed or pressed any more (the guarded d), and the import ends.
+    var D = akD(), d = Object.create(D), away = function () { return !backupIsHere(at); };
+    d.setReactInput = function (e, v) { return away() ? false : D.setReactInput(e, v); };
+    d.clickEl = function (e) { return away() ? false : D.clickEl(e); };
+    var out = { added: [], present: [], failed: [], notes: [], saved: "none", saveText: "" };
+    var opened = await akRinggGoto();
+    if (away() && !d.isAuthRedirect()) return akMovedOut(out);
+    if (!opened || away()) { out.failed.push("Couldn't open Advanced Analysis on this bot."); return out; }
     var f0 = akRinggAddRow(akRinggBox().box);
     if (f0 && ((f0.name && f0.name.value) || (f0.def && f0.def.value))) {
       out.failed.push("Nothing was imported: the add-key row already has text in it. Add or clear it first, then import again.");
       out.saved = "blocked"; return out;
     }
+    // A Save still running answers with the same message as ours: wait for it first.
+    var saveDone = async function () {
+      var runs = function () { return d.saveInFlight() || akRinggSaving(); };
+      if (!runs()) return true;
+      if (!(await d.waitFor(function () { return away() || !runs(); }, 15000, 200))) return false;
+      if (!away()) await d.sleep(400);   // its message
+      return true;
+    };
+    if (!(await saveDone())) {
+      out.failed.push("Nothing was imported: the page is still saving. Wait for it to finish, then import again.");
+      out.saved = "blocked"; return out;
+    }
+    if (away() && !d.isAuthRedirect()) return akMovedOut(out);
+    if (away() || !akRinggBox()) { out.failed.push("Advanced Analysis closed before the import. Open it, then import again."); return out; }
     var dirty = akRinggUnsaved();
     // v6: unsaved edits on the card (keys removed or changed, not saved) are
     // stored too: Ringg's Save stores the whole card. Not pressed over them when a
     // key failed — after Remove all that would store a list with keys missing.
     var before = akRinggRead() || [];
     var have = Object.create(null); before.forEach(function (k) { have[k.name.toLowerCase()] = k; });
-    var typeNotes = [], defNotes = [], slowClears = 0, botPath = location.pathname;
+    var typeNotes = [], defNotes = [], slowClears = 0;
     // no pause before Add on a page that takes typed values at once; the first key
     // that shows otherwise is done once more, with a pause from then on (v6.1)
     var settle = 0, again = Object.create(null);
     // take a key this import just added back off the page (never saved)
     var takeOff = async function (row, isK) {
+      if (away()) return false;   // the row is another bot's own key
       var rm = [].slice.call(akRinggBox() ? akRinggBox().box.querySelectorAll('button[aria-label^="Remove "]') : []).filter(function (b) {
         return akNorm(b.getAttribute("aria-label").replace(/^Remove\s+/, "")).toLowerCase() === row.name.toLowerCase();
       })[0];
       if (!rm) return false;
       d.clickEl(rm);
-      return !!(await d.waitFor(function () { return !(akRinggRead() || []).some(isK); }, 2000, 120));
+      return !!(await d.waitFor(function () { return away() || !(akRinggRead() || []).some(isK); }, 2000, 120));
     };
     keys = akGroupByType(keys, function (k) { return akTypeForRingg(k.type, src).label; });
     for (var i = 0; i < keys.length; i++) {
       var k = keys[i];
       if (have[k.name.toLowerCase()]) {
         var cur = have[k.name.toLowerCase()];
-        out.present.push(k.name + (cur.type && akTypeForRingg(k.type, src).label !== cur.type ? " (on the bot as " + cur.type + ", file says " + k.type + " — left as is)" : ""));
+        out.present.push(k.name + (cur.type && akTypeForRingg(k.type, src).label !== cur.type ? " (on the bot as " + cur.type + ", file says " + k.type + ", left as is)" : ""));
         continue;
       }
       var want = akTypeForRingg(k.type, src);
       if (want.note) typeNotes.push(k.name + ": " + want.note);
       var rb = akRinggBox(), f = rb && akRinggAddRow(rb.box);
-      if (!rb || location.pathname !== botPath) { out.stopped = true; break; }   // the section closed or another bot was opened (navigation): stop, report what happened
-      if (!f || !f.add) { out.failed.push(k.name + " — the add-key form was not found"); continue; }
+      if (!rb || away()) { out.stopped = true; break; }   // the section closed or another bot was opened (navigation): stop, report what happened
+      if (!f || !f.add) { out.failed.push(k.name + ": the add-key form was not found"); continue; }
       // what the add row holds now, read fresh (Ringg may redraw it)
       var nowRow = function () { var x = akRinggBox(); return x && akRinggAddRow(x.box); };
       var nameIn = function () { var x = nowRow(); return !!x && x.name.value.toLowerCase() === k.name.toLowerCase(); };
       d.setReactInput(f.name, k.name);
       await akTurn();   // Ringg takes the value (or puts the old one back) in this turn
       if (!(await akSoon(nameIn, 200))) { f = nowRow() || f; d.setReactInput(f.name, k.name); await d.sleep(80); }
-      if (!(await akRinggSetType(f, want))) { out.failed.push(k.name + " — type " + want.label + " could not be chosen"); d.setReactInput(f.name, ""); continue; }
+      var typeOk = await akRinggSetType(f, want, d, away);
+      if (away()) { out.stopped = true; break; }
+      if (!typeOk) { out.failed.push(k.name + ": type " + want.label + " could not be chosen"); d.setReactInput(f.name, ""); continue; }
       rb = akRinggBox(); if (!rb) { out.stopped = true; break; }
       f = akRinggAddRow(rb.box);
-      if (!f || !f.add) { out.failed.push(k.name + " — the add-key form was not found"); continue; }
+      if (!f || !f.add) { out.failed.push(k.name + ": the add-key form was not found"); continue; }
       // always set the default box (empty when the key has none): a value left
       // from an earlier key must never be added to this one
       var dWant = k.default || "", hasDef = !!f.def;
@@ -8753,25 +9656,27 @@
         if (!defIn()) {
           f = nowRow() || f; if (f.def) d.setReactInput(f.def, ""); await d.sleep(80);
           var xd = nowRow();
-          if (xd && xd.def && xd.def.value !== "") { out.failed.push(k.name + " — its default value could not be set"); d.setReactInput(xd.name, ""); await akTurn(); continue; }
+          if (xd && xd.def && xd.def.value !== "") { out.failed.push(k.name + ": its default value could not be set"); d.setReactInput(xd.name, ""); await akTurn(); continue; }
         }
       }
       f = nowRow() || f;
       if (!nameIn()) { d.setReactInput((nowRow() || f).name, k.name); await d.sleep(80); f = nowRow() || f; }   // a late redraw emptied it: once more
       if (!nameIn() && !again["name " + k.name]) { again["name " + k.name] = 1; await d.sleep(300); i--; continue; }   // wiped by a slow redraw: once more
-      if (!nameIn()) { out.failed.push(k.name + " — the add-key form did not take the name"); d.setReactInput(f.name, ""); await akTurn(); continue; }
+      if (!nameIn()) { out.failed.push(k.name + ": the add-key form did not take the name"); d.setReactInput(f.name, ""); await akTurn(); continue; }
       await akSoon(function () { var x = nowRow(); return x && x.add && !x.add.disabled; }, 1000);
       if (settle) await d.sleep(settle);
       f = nowRow() || f;
       var defShown = hasDef && !!f.def && sameDef(f.def.value);
       if (!nameIn() && !again["name " + k.name]) { again["name " + k.name] = 1; await d.sleep(300); i--; continue; }   // wiped by a slow redraw: once more
-      if (!nameIn()) { out.failed.push(k.name + " — the add-key form did not take the name"); d.setReactInput(f.name, ""); await akTurn(); continue; }
+      if (!nameIn()) { out.failed.push(k.name + ": the add-key form did not take the name"); d.setReactInput(f.name, ""); await akTurn(); continue; }
+      if (away()) { out.stopped = true; break; }   // another bot since: never press Add there
       d.clickEl(f.add);
       var isK = function (x) { return x.name.toLowerCase() === k.name.toLowerCase(); };
-      var ok = await akSoon(function () { return (akRinggRead() || []).some(isK); }, 3000);
-      if (!ok) ok = await d.waitFor(function () { return (akRinggRead() || []).some(isK); }, 2000, 250);   // a late render
+      var ok = await akSoon(function () { return away() || (akRinggRead() || []).some(isK); }, 3000);
+      if (!ok) ok = await d.waitFor(function () { return away() || (akRinggRead() || []).some(isK); }, 2000, 250);   // a late render
+      if (away()) { out.stopped = true; break; }   // the rows are another bot's: never read or remove one
       if (!ok && settle < 150) { settle = 150; again[k.name] = 1; i--; continue; }
-      if (!ok) { out.failed.push(k.name + " — Add did not take"); continue; }
+      if (!ok) { out.failed.push(k.name + ": Add did not take"); continue; }
       var row = (akRinggRead() || []).filter(isK)[0];
       // the box showed the right default but the key got another one: added too early
       if (row && row.type === want.label && defShown && !sameDef(row.default) && !again[k.name] && settle < 150) {
@@ -8786,8 +9691,9 @@
       if (row && row.type !== want.label) {
         // wrong type: take it back off the page (never saved), report it
         var gone = await takeOff(row, isK);
+        if (away()) { out.stopped = true; break; }
         if (!gone) out.wrongLeft = (out.wrongLeft || []).concat(row.name);   // never pressed Save over it
-        out.failed.push(k.name + " — Ringg added it as " + row.type + " instead of " + want.label + (gone ? "; taken back off the page" : "; it is still on the page"));
+        out.failed.push(k.name + ": Ringg added it as " + row.type + " instead of " + want.label + (gone ? "; taken back off the page" : "; it is still on the page"));
         continue;
       }
       out.added.push(k.name);
@@ -8797,38 +9703,47 @@
       if (slowClears < 2) slowClears = await akSoon(function () { var x = nowRow(); return !!x && !x.name.value && (!x.def || !x.def.value); }, 400) ? 0 : slowClears + 1;
       await akTurn();
     }
-    if (location.pathname !== botPath) out.stopped = true;   // never press Save on another bot
+    if (away()) {   // never press Save on another bot
+      if (!d.isAuthRedirect()) return akMovedOut(out);
+      out.stopped = true;
+    }
     if (out.stopped) {
-      out.failed.push("The import stopped: Advanced Analysis closed while it ran." + (out.added.length ? " Added on the page, NOT saved: " + out.added.join(", ") + " — go back and press Save to keep them, or reload to drop them." : ""));
+      out.failed.push("The import stopped: Advanced Analysis closed while it ran." + (out.added.length ? " Added on the page, NOT saved: " + out.added.join(", ") + ". Go back and press Save to keep them, or reload to drop them." : ""));
       out.saved = out.added.length ? "failed" : "nothing";
       out.saveText = "";
       return out;
     }
     if (typeNotes.length) out.notes.push("Type changed to fit Ringg: " + typeNotes.join("; ") + ".");
-    if (defNotes.length) out.notes.push("Default value differs on the page — check: " + defNotes.join("; ") + ".");
+    if (defNotes.length) out.notes.push("Default value differs on the page. Check: " + defNotes.join("; ") + ".");
     if (!out.added.length) { out.saved = "nothing"; return out; }
-    if (!akRinggBox()) { out.saved = "failed"; out.saveText = "Advanced Analysis closed before Save — go back and press Save to keep the added keys"; return out; }
+    if (!akRinggBox()) { out.saved = "failed"; out.saveText = "Advanced Analysis closed before Save. Go back and press Save to keep the added keys"; return out; }
     // a wrong-typed key could not be taken back off the page: Save would store it — don't
     if (out.wrongLeft && out.wrongLeft.length) {
       out.saved = "failed";
-      out.saveText = "NOT saved, because " + out.wrongLeft.join(", ") + " has the wrong type and is still on the page. Remove it, then press Save to keep the other added keys — or reload to drop everything";
+      out.saveText = "NOT saved, because " + out.wrongLeft.join(", ") + " has the wrong type and is still on the page. Remove it, then press Save to keep the other added keys, or reload to drop everything";
       return out;
     }
     if (dirty && out.failed.length) { out.saved = "left"; return out; }
     out.withEdits = !!dirty;
+    if (!(await saveDone())) { out.saved = "failed"; out.saveText = "the page is still saving. Wait for it to finish, then press Save on the page"; return out; }
+    if (away() && !d.isAuthRedirect()) return akMovedOut(out);
+    if (away() || !akRinggBox()) { out.saved = "failed"; out.saveText = "Advanced Analysis closed before Save. Go back and press Save to keep the added keys"; return out; }
     var sb = akRinggSave(akRinggBox().box);
-    if (!sb) { out.saved = "failed"; out.saveText = "the Save button was not found — press Save on the page"; return out; }
+    if (!sb) { out.saved = "failed"; out.saveText = "the Save button was not found. Press Save on the page"; return out; }
     var snap = d.toastSnapshot();
     d.clickEl(sb);
     var res = await d.waitToastResult(/sav|updat|success/i, 8000, snap);
+    if (!away()) await d.sleep(400);
+    // another bot during or after the Save: its keys say nothing about this import
+    if (away() && !d.isAuthRedirect()) return akMovedOut(out);
     out.saved = res.state === "ok" ? "saved" : res.state === "fail" ? "failed" : "unconfirmed";
     out.saveText = res.text || "";
-    await d.sleep(400);
+    if (away()) return out;   // sent to sign in: nothing to read back
     if (out.saved === "saved") { var sn = akRinggSnap(); if (sn) _akRinggSaved = { path: location.pathname, snap: sn }; }
     var after = akRinggRead() || [];
     out.added = out.added.filter(function (n) {
       var there = after.some(function (x) { return x.name.toLowerCase() === n.toLowerCase(); });
-      if (!there) out.failed.push(n + " — not on the page after Save");
+      if (!there) out.failed.push(n + ": not on the page after Save");
       return there;
     });
     return out;
@@ -8843,7 +9758,18 @@
     return order.reduce(function (a, t) { return a.concat(by[t]); }, []);
   }
   // ---- Rezolv writer (Magic Port's analysis-keys step, keys only) -------------
-  async function akRezolvImport(keys, src) {
+  async function akRezolvImport(keys, src, at) {
+    // at: the bot Import was pressed on. In place before the first wait: every
+    // check of the page (the writer's too) stops once another bot shows.
+    var d0 = akD(), auth0 = d0.isAuthRedirect, mv = { on: false };
+    d0.isAuthRedirect = function () {
+      if (!mv.on && !backupIsHere(at) && !auth0.apply(d0, arguments)) mv.on = true;
+      return mv.on || auth0.apply(d0, arguments);
+    };
+    try { return await akRezolvRun(keys, src, mv); }
+    finally { d0.isAuthRedirect = auth0; }
+  }
+  async function akRezolvRun(keys, src, mv) {
     var out = { added: [], present: [], failed: [], notes: [], saved: "none", saveText: "" };
     var MPI = window.MagicPortImport, d = akD();
     if (!MPI || !MPI._sections || !MPI._sections.analysis) { out.failed.push("The Rezolv writer isn't available on this page."); return out; }
@@ -8855,14 +9781,17 @@
     }
     // A Save still running redraws the list when it ends: wait for it first.
     if (d.v2SaveBar() && d.saveInFlight() && !(await d.waitFor(function () { return !d.saveInFlight(); }, 15000, 200))) {
+      if (d.isAuthRedirect() && mv.on) return akMovedOut(out);
       out.failed.push("Nothing was imported: the page is still saving. Wait for it to finish, then import again.");
       out.saved = "blocked"; return out;
     }
     // The page-wide Save stores EVERY unsaved change on the bot. v6: it is
     // pressed on top of the person's own unsaved edits too, but not when a key
     // failed — after Remove all that would store a list with keys missing.
+    if (d.isAuthRedirect() && mv.on) return akMovedOut(out);
     var dirty = !!d.v2SaveBar();
     if (MPI.gotoTabHidden) { try { await MPI.gotoTabHidden("Post-call analysis", { budgetMs: 8000 }); } catch (e) {} }
+    if (d.isAuthRedirect() && mv.on) return akMovedOut(out);
     var row0 = akRezolvAddRow(), kin = row0 && row0.querySelector("input");
     if (kin && kin.value) {
       out.failed.push("Nothing was imported: the Key name box already has text in it. Add or clear it first, then import again.");
@@ -8875,7 +9804,7 @@
       var m = akTypeForRezolv(k.type);
       var key = k.name.toLowerCase();
       if (have[key]) {
-        out.present.push(k.name + (have[key].type && have[key].type !== m.type ? " (on the bot as " + have[key].type + ", file says " + m.type + " — left as is)" : ""));
+        out.present.push(k.name + (have[key].type && have[key].type !== m.type ? " (on the bot as " + have[key].type + ", file says " + m.type + ", left as is)" : ""));
         return;
       }
       if (m.note) typeNotes.push(k.name + ": " + m.note);
@@ -8884,11 +9813,14 @@
       have[key] = { name: k.name };
     });
     if (typeNotes.length) out.notes.push("Type changed to fit Rezolv: " + typeNotes.join("; ") + ".");
-    if (defs.length) out.notes.push("Default values can't be set on Rezolv — not carried: " + defs.join(", ") + ".");
+    if (defs.length) out.notes.push("Default values can't be set on Rezolv, so not carried: " + defs.join(", ") + ".");
     if (!add.length) { out.saved = "nothing"; return out; }
     add = akGroupByType(add, function (x) { return x.type; });
-    var r = await MPI._sections.analysis({ prompt: "", keys: add, addOnly: true, noSaveOnFail: dirty }, {});
-    r = r || {};
+    // The writer stops at every check once the page shows another bot (as in a
+    // migration): nothing is added or saved there.
+    var r = (await MPI._sections.analysis({ prompt: "", keys: add, addOnly: true, noSaveOnFail: dirty }, {})) || {};
+    d.isAuthRedirect();
+    if (mv.on && !r.ok) return akMovedOut(out);   // its keys could not be read back, or never went in
     out.added = (r.createdNames || []).slice();
     (r.pendingNames || []).forEach(function (n) { if (out.added.indexOf(n) === -1) out.added.push(n); });   // added on the page, Save didn't go through
     (r.failedItems || []).forEach(function (x) { out.failed.push(x); });
@@ -8897,6 +9829,8 @@
     out.saved = r.saved || (r.ok ? "saved" : "failed");
     out.withEdits = dirty;
     if (r.reason) out.saveText = r.reason;
+    // No Save was needed: with these keys back the page is as it was last saved.
+    if (out.saved === "none" && !mv.on && out.added.length && !out.failed.length && !d.v2SaveBar()) out.saved = "same";
     // v5.9.6: the step stopped before any key (the section didn't open, the page
     // went to sign-in …): it returns a reason but no failed items. Say so — it
     // used to end as "Nothing to add — the bot already has every key".
@@ -8921,9 +9855,11 @@
   }
 
   // ---- run an import + show the result in the panel ---------------------------
-  async function akRunImport(parsed) {
+  // at: the bot on the page when the file was chosen (Import pressed).
+  async function akRunImport(parsed, at) {
+    at = at || ppHere();
     if (_akBusy) { toast("A post-call analysis keys import is already running.", null, "info"); return; }
-    if (_mpRun) { toast("A Magic Port migration is running — wait for it to finish.", null, "info"); return; }
+    if (_mpRun) { toast("A Magic Port migration is running. Wait for it to finish.", null, "info"); return; }
     // ppLock("import") is re-entrant for the same kind: a prompt import / Undo
     // still writing would let this start in the middle of it — refuse instead.
     if (typeof ppBusy === "function" && ppBusy()) { toast(BUSY_MSG, null, "info"); return; }
@@ -8933,40 +9869,103 @@
     var out;
     try {
       akFrames(true);
-      out = akPlatform() === "rezolv" ? await akRezolvImport(parsed.keys, parsed.source) : await akRinggImport(parsed.keys, parsed.source);
+      out = !backupIsHere(at) ? akMovedOut({ added: [], present: [], failed: [], notes: [] })
+        : akPlatform() === "rezolv" ? await akRezolvImport(parsed.keys, parsed.source, at) : await akRinggImport(parsed.keys, parsed.source, at);
     } catch (e) {
       out = { added: [], present: [], failed: ["The import stopped: " + (e && e.message ? e.message : "unexpected error")], notes: [], saved: "failed" };
     } finally { akFrames(false); _akBusy = false; if (typeof ppUnlock === "function") ppUnlock("import"); }
-    if (parsed.bad) out.notes.push(parsed.bad + " entr" + (parsed.bad === 1 ? "y" : "ies") + " in the file had no usable name — skipped.");
-    if (parsed.long) out.notes.push(parsed.long + " name" + (parsed.long === 1 ? " is" : "s are") + " longer than 100 characters — skipped.");
+    try { if (out && out.added && out.added.length) { if (out.saved === "saved") dockSaved(true); else dockDirty("keys", out.saved !== "same", at); } } catch (e) {}
+    if (parsed.bad) out.notes.push(parsed.bad + " entr" + (parsed.bad === 1 ? "y" : "ies") + " in the file had no usable name, skipped.");
+    if (parsed.long) out.notes.push(parsed.long + " name" + (parsed.long === 1 ? " is" : "s are") + " longer than 100 characters, skipped.");
     if (parsed.dups && parsed.dups.length) out.notes.push("Listed twice in the file (only the first was used): " + parsed.dups.join(", ") + ".");
-    akShowResults(out, parsed);
+    akShowResults(out, parsed, at);
   }
-  function akShowResults(out, parsed) {
+  // ---- keys results: their CSS + the pieces both screens (import, Remove all) share ----
+  RS_EXTRA.push(`
+/* ---- post-call analysis keys: import result, Remove all result ---- */
+.rs-ak-head{align-items:flex-start;margin:0}
+.rs-ak-badge{width:24px;height:24px;flex:none;margin-top:-1px;box-sizing:border-box;border-radius:12px;display:flex;align-items:center;justify-content:center;animation:rs-popin .45s var(--rs-spring) both}
+.rs-ak-badge.ok{background:var(--tint);color:var(--green)}
+.rs-ak-badge.bad{background:var(--del-bg);color:var(--red)}
+.rs-ak-head .rs-ak-badge svg{flex:none;animation:none}
+.rs-ak-head .rs-donehead-t{flex:1;min-width:0}
+.rs-ak-sub{margin:8px 0 0;overflow-wrap:anywhere}
+.rs-ak-sub.rs-callout{margin:12px 0 0}
+.rs-ak-from{margin:12px 0 0;overflow-wrap:anywhere}
+.rs-ak-list{margin:12px 0 0;padding:12px 0 0;border-top:1px solid var(--line)}
+.rs-ak-row{flex-wrap:wrap;align-items:flex-start;gap:0 10px;padding:8px 0}
+.rs-ak-row .rs-line-dot{background:none;border-radius:0;font-size:0}
+.rs-ak-row .rs-line-dot svg{display:block}
+.rs-ak-row .rs-line-body{flex:1 1 auto;max-width:calc(100% - 30px)}
+.rs-ak-row .rs-line-meta{flex:none;max-width:none;margin-left:auto;line-height:20px;white-space:nowrap}
+.rs-ak-row .rs-line-sub{margin-top:2px}
+/* a bare key name beside its outcome: one line, cut with "…" (the full name is its title) */
+.rs-ak-one{flex-wrap:nowrap}
+.rs-ak-one .rs-line-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rs-ak-tick path{stroke-dasharray:24;animation:rs-ak-tick .5s ease-out .2s both}
+@keyframes rs-ak-tick{from{stroke-dashoffset:24}}
+@media (forced-colors:active){.rs-ak-badge{border:1px solid CanvasText}}
+`);
+  // Heading: a small round mark + the title; the sentence goes under it (on the
+  // amber callout when it tells the user to press Save). Returns the heading.
+  function akResultHead(ok, title, sub, unsaved, at) {   // at: the bot the job ran on
+    var head = el("div", "rs-donehead rs-ak-head");
+    var badge = el("span", "rs-ak-badge " + (ok ? "ok" : "bad"));
+    badge.setAttribute("aria-hidden", "true");
+    badge.innerHTML = ok ? icPath(IC_D.check, 14, 2, 'class="rs-ak-tick"') : icPath(IC_D.cross, 14, 2);
+    head.appendChild(badge);
+    head.appendChild(el("div", "rs-donehead-t", title));
+    panel.appendChild(head);
+    if (!sub) return head;
+    var s = unsaved ? callout("warn", null, sub) : el("div", null, sub);
+    if (unsaved && at) ppAboutBot(s.lastChild, at, sub);
+    s.className += " rs-donehead-s rs-ak-sub";
+    panel.appendChild(s);
+    return head;
+  }
+  function akList() {
+    var list = el("div", "rs-ak-list");
+    list.setAttribute("role", "list");
+    return list;
+  }
+  // One result row: lineRow() with a drawn mark in place of the character.
+  // Text from a keys file as shown: invisible format characters out (ZWJ / ZWNJ stay, as in akParse).
+  function akShown(s) { return String(s == null ? "" : s).replace(/(?![\u200c\u200d])\p{Cf}/gu, ""); }
+  function akRow(list, ch, text, meta, sub) {
+    text = akShown(text);
+    var row = lineRow(ch, null, text, meta, sub);
+    row.className += " rs-ak-row" + (meta && !/\s\(/.test(text) ? " rs-ak-one" : "");   // "name (on the bot as …)" is told in full
+    row.querySelector(".rs-line-label").title = text;
+    row.setAttribute("role", "listitem");
+    row.querySelector(".rs-line-dot").innerHTML = ch === "✓" ? icPath(IC_D.check, 20, 2, 'class="rs-ak-tick"')
+      : ch === "✕" ? icPath(IC_D.cross, 20, 2) : ch === "!" ? IC.warn : IC.same;
+    list.appendChild(row);
+  }
+  function akShowResults(out, parsed, at) {
     try { ensureUI(); ppShowHost(true); } catch (e) {}
     freshPanel("Import results");
-    var bad = out.failed.length, left = out.saved === "left", savedOk = out.saved === "saved" || out.saved === "nothing" || left;
-    var head = el("div", "rs-donehead");
-    head.innerHTML = (bad && !out.added.length) || !savedOk ? IC.err.replace(/width="24" height="24"/, 'width="42" height="42" class="rs-shake"') : IC.done;
-    var ht = el("div");
-    ht.appendChild(el("div", "rs-donehead-t", out.added.length
-      ? (out.saved === "saved" ? "Post-call analysis keys saved" : left ? out.added.length + " key" + (out.added.length === 1 ? "" : "s") + " added — not saved yet" : "Keys added — save not confirmed")
-      : (bad || !savedOk ? "No keys were added" : "Nothing to add — the bot already has every key")));
-    ht.appendChild(el("div", "rs-donehead-s", out.added.length
-      ? (out.saved === "saved" ? out.added.length + " added and saved. Keys already on the bot were left as they were." + (out.withEdits ? " The other unsaved changes on the page were saved too." : "")
+    var bad = out.failed.length, left = out.saved === "left", same = out.saved === "same", savedOk = out.saved === "saved" || out.saved === "nothing" || left || same;
+    var head = akResultHead(!((bad && !out.added.length) || !savedOk), out.added.length
+      ? (out.saved === "saved" ? "Post-call analysis keys saved" : same ? "Keys are back as last saved" : left ? out.added.length + " key" + (out.added.length === 1 ? "" : "s") + " added, not saved yet" : "Keys added, save not confirmed")
+      : out.moved ? "Import stopped" : (bad || !savedOk ? "No keys were added" : "Nothing to add: the bot already has every key"),
+      out.added.length
+      ? (out.saved === "saved" ? ""   // the rows say it all (board R-KeysResult); other saved edits: see Details below
+        : same ? "There is nothing to save."
         : left ? "Some keys couldn't be added and the page already had unsaved changes, so PromptPort didn't press Save. Add the missing keys, then press Save on the page."
         : "Check the page and press Save if it still shows unsaved changes." + (out.saveText ? " (" + out.saveText + ")" : ""))
-      : "Keys already on the bot were left as they were."));
-    head.appendChild(ht);
-    panel.appendChild(head);
-    if (parsed && parsed.fromCsv) panel.appendChild(el("div", "rs-note", "From: a CSV file"));
-    else if (parsed && parsed.fromTable) panel.appendChild(el("div", "rs-note", "From: a Markdown table"));
-    else if (parsed && (parsed.source || parsed.bot)) panel.appendChild(el("div", "rs-note", "From: " + (parsed.bot || "a bot") + (AK_SOURCES[parsed.source] ? " (" + AK_SOURCES[parsed.source] + ")" : "")));
-    out.added.forEach(function (n) { panel.appendChild(lineRow("✓", null, n, out.saved === "saved" ? "added" : "added, not saved")); });
-    out.present.forEach(function (n) { panel.appendChild(lineRow("=", null, n, "already on the bot")); });
-    out.failed.forEach(function (n) { panel.appendChild(lineRow("✕", null, n)); });
-    out.notes.forEach(function (n) { panel.appendChild(lineRow("!", null, n)); });
-    if (out.added.length) setLinks(true);
+      : out.moved ? "" : "Keys already on the bot were left as they were.",
+      out.added.length > 0 && out.saved !== "saved" && !same, at);
+    if (parsed && parsed.fromCsv) panel.appendChild(el("div", "rs-note rs-ak-from", "From: a CSV file"));
+    else if (parsed && parsed.fromTable) panel.appendChild(el("div", "rs-note rs-ak-from", "From: a Markdown table"));
+    else if (parsed && (parsed.source || parsed.bot)) panel.appendChild(el("div", "rs-note rs-ak-from", "From: " + (akShown(parsed.bot) || "a bot") + (AK_SOURCES[parsed.source] ? " (" + AK_SOURCES[parsed.source] + ")" : "")));
+    var list = akList();
+    out.added.forEach(function (n) { akRow(list, "✓", n, out.saved === "saved" || same ? "added" : "added, not saved"); });
+    out.present.forEach(function (n) { akRow(list, "=", n, "already on the bot"); });
+    out.failed.forEach(function (n) { akRow(list, "✕", n); });
+    out.notes.forEach(function (n) { akRow(list, "!", n); });
+    if (list.firstChild) panel.appendChild(list);
+    if (out.added.length && out.saved === "saved" && out.withEdits) panel.appendChild(ppDetails("Details", [out.added.length +
+      " added and saved. Keys already on the bot were left as they were. The other unsaved changes on the page were saved too."]));
     addCloseRow();
     akFocusHead(head);
   }
@@ -8974,15 +9973,15 @@
   // ---- the two buttons on the page ------------------------------------------
   var _akPickInput = null;   // held, so the picker's change event can't be lost to garbage collection
   function akPick(cb) {
-    var inp = _akPickInput = document.createElement("input");
+    var inp = _akPickInput = document.createElement("input"), at = ppHere();   // the bot Import keys was pressed on
     inp.type = "file"; inp.accept = ".zip,.json,.md,.csv,.txt,application/zip,application/json,text/markdown,text/csv,text/plain";
     inp.addEventListener("change", function () {
       var f = inp.files && inp.files[0]; _akPickInput = null;
-      if (f) Promise.resolve().then(function () { return cb(f); }).catch(function () { toast("Couldn't read the file.", null, "info"); });
+      if (f) Promise.resolve().then(function () { return cb(f, at); }).catch(function () { toast("Couldn't read the file.", null, "info"); });
     });
     inp.click();
   }
-  async function akImportFile(file) {
+  async function akImportFile(file, at) {
     if (!file) return;
     if (file.size > MAX_IMPORT_BYTES) { toast("That file is too large to be a post-call analysis keys file.", null, "info"); return; }
     var parsed;
@@ -8991,14 +9990,14 @@
       if (parsed.notKeys) { toast(AK_CSV_NOT_KEYS, null, "info"); return; }
     } else if (/\.zip$/i.test(file.name || "")) {
       parsed = await akPeekZip(await file.arrayBuffer());
-      if (!parsed) { toast("That ZIP has no post-call analysis keys file — use one made by Export keys.", null, "info"); return; }
+      if (!parsed) { toast("That ZIP has no post-call analysis keys file. Use one made by Export keys.", null, "info"); return; }
     } else if (/\.(json|md|markdown|txt)$/i.test(file.name || "")) {
       parsed = await akReadTextFile(file);
       if (parsed.notKeys) { toast(AK_TEXT_NOT_KEYS, null, "info"); return; }
     } else { toast("Choose the .zip or .json from Export keys, a .md, or a .csv (like Download Sample).", null, "info"); return; }
     if (parsed.error) { toast(parsed.error, null, "info"); return; }
     if (!parsed.keys.length) { toast("The file lists no keys.", null, "info"); return; }
-    await akRunImport(parsed);
+    await akRunImport(parsed, at);
   }
   function akExport() {
     var keys = akRead();
@@ -9098,10 +10097,16 @@
       return { name: akNorm(b.getAttribute("aria-label").replace(/^Remove\s+/, "")), btn: b };
     });
   }
-  async function akRemoveAll() {
+  async function akRemoveAll(at) {   // at: the bot Remove all was pressed on
+    at = at || ppHere();
+    var away = function () { return !backupIsHere(at); };
+    var moved = function () {
+      out.moved = true; out.blocked = ""; out.removed = [];
+      out.failed = ["Another bot was opened before this was done. Nothing was removed there. Go back to the first bot, check its keys, then try again."];
+    };
     var d = akD(), out = { removed: [], failed: [], backup: "", blocked: "" };
-    if (_akBusy || _mpRun || (typeof ppBusy === "function" && ppBusy())) { toast("Another PromptPort task is running — wait for it to finish.", null, "info"); return; }
-    if (typeof ppLock === "function" && !ppLock("import")) { toast(BUSY_MSG, null, "info"); return; }
+    if (_akBusy || _mpRun || (typeof ppBusy === "function" && ppBusy())) { toast("Another PromptPort task is running. Wait for it to finish.", null, "info"); return; }
+    if (typeof ppLock === "function" && !ppLock("import", true)) { toast(BUSY_MSG, null, "info"); return; }
     _akBusy = true;
     try {
       // 1. unsaved edits are fine (nothing is saved here; the backup below holds
@@ -9111,6 +10116,7 @@
         if (d.v2SaveBar() && d.saveInFlight() && !(await d.waitFor(function () { return !d.saveInFlight(); }, 15000, 200))) out.blocked = "the page is still saving. Wait for it to finish, then try again";
         else out.dirty = !!d.v2SaveBar();
       } else out.dirty = !!akRinggUnsaved();
+      if (away()) { moved(); akShowRemoveResults(out); return; }
       var keys = akRead() || [];
       if (!out.blocked && !keys.length) out.blocked = "there are no post-call analysis keys to remove";
       if (out.blocked) { akShowRemoveResults(out); return; }
@@ -9126,34 +10132,34 @@
       var names0 = akRemoveBtnsNow().map(function (x) { return x.name; });
       // (a page that redraws its list after every click detaches the other
       // buttons: then each pass removes one — so allow one pass per key)
-      for (var pass = 0; pass < names0.length + 3; pass++) {
+      for (var pass = 0; pass < names0.length + 3 && !away(); pass++) {
         var list = akRemoveBtnsNow();
         if (!list.length) break;
-        list.forEach(function (it) { if (it.btn && it.btn.isConnected) { try { d.clickEl(it.btn); } catch (e) {} } });
-        await d.waitFor(function () { return akRemoveBtnsNow().length < list.length; }, 1500, 60);
+        list.forEach(function (it) { if (it.btn && it.btn.isConnected && !away()) { try { d.clickEl(it.btn); } catch (e) {} } });
+        await d.waitFor(function () { return away() || akRemoveBtnsNow().length < list.length; }, 1500, 60);
       }
+      if (away()) { moved(); akShowRemoveResults(out); return; }
       var left = akRemoveBtnsNow();
       names0.forEach(function (n) { if (!left.some(function (x) { return x.name === n; })) out.removed.push(n); });
-      left.forEach(function (x) { out.failed.push(x.name + " — still on the page (its Remove didn't take)"); });
+      left.forEach(function (x) { out.failed.push(x.name + ": still on the page (its Remove didn't take)"); });
     } finally { _akBusy = false; if (typeof ppUnlock === "function") ppUnlock("import"); }
-    akShowRemoveResults(out);
+    if (out.removed.length) dockDirty("keys", true, at);
+    akShowRemoveResults(out, at);
   }
-  function akShowRemoveResults(out) {
+  function akShowRemoveResults(out, at) {
     try { ensureUI(); ppShowHost(true); } catch (e) {}
     freshPanel("Import results");
-    var head = el("div", "rs-donehead");
-    head.innerHTML = out.removed.length ? IC.done : IC.err.replace(/width="24" height="24"/, 'width="42" height="42" class="rs-shake"');
-    var ht = el("div");
-    ht.appendChild(el("div", "rs-donehead-t", out.blocked ? "Nothing was removed" : out.removed.length ? out.removed.length + " post-call analysis key" + (out.removed.length === 1 ? "" : "s") + " removed on the page" : "No keys were removed"));
-    ht.appendChild(el("div", "rs-donehead-s", out.blocked ? "Stopped: " + out.blocked + "." :
-      out.dirty ? "Not saved yet — press Save on the page to keep this. The page already had unsaved changes: Discard or a reload brings back the last saved keys and drops those changes too."
-      : "Not saved yet — press Save on the page to keep this, or Discard / reload the page to bring the keys back."));
-    head.appendChild(ht);
-    panel.appendChild(head);
-    if (out.backup) panel.appendChild(lineRow("✓", null, "Backup downloaded first", null, out.backup + (out.dirty ? " — the keys as they were on the page, with your unsaved changes. Import keys with this file adds them back."
-      : " — to undo now, Discard or reload the page (nothing is saved). After a Save, Import keys with this file adds them back.")));
-    out.removed.forEach(function (n) { panel.appendChild(lineRow("✓", null, n, "removed, not saved")); });
-    out.failed.forEach(function (n) { panel.appendChild(lineRow("✕", null, n)); });
+    var head = akResultHead(out.removed.length > 0, out.moved ? "Remove all stopped" : out.blocked ? "Nothing was removed" : out.removed.length ? out.removed.length + " post-call analysis key" + (out.removed.length === 1 ? "" : "s") + " removed on the page" : "No keys were removed",
+      out.moved ? "" : out.blocked ? "Stopped: " + out.blocked + "." :
+      out.dirty ? "Not saved yet. Press Save on the page to keep this. The page already had unsaved changes: Discard or a reload brings back the last saved keys and drops those changes too."
+      : "Not saved yet. Press Save on the page to keep this, or Discard / reload the page to bring the keys back.",
+      !out.blocked && out.removed.length > 0, at);
+    var list = akList();
+    if (out.backup) akRow(list, "✓", "Backup downloaded first", null, out.backup + (out.moved ? "" : out.dirty ? ": the keys as they were on the page, with your unsaved changes. Import keys with this file adds them back."
+      : ". To undo now, Discard or reload the page (nothing is saved). After a Save, Import keys with this file adds them back."));
+    out.removed.forEach(function (n) { akRow(list, "✓", n, "removed, not saved"); });
+    out.failed.forEach(function (n) { akRow(list, "✕", n); });
+    if (list.firstChild) panel.appendChild(list);
     addCloseRow();
     akFocusHead(head);
   }
@@ -9165,7 +10171,7 @@
     var red = akDangerColor();
     var wrap = document.createElement("span");
     wrap.style.display = "contents";
-    wrap.setAttribute("data-pp-ak-rm", "1");
+    wrap.setAttribute("data-pp7-ak-rm", PP_ME);
     function icon(btn) { btn.insertBefore(akSvg(AK_BIN, like, "trash-2"), btn.firstChild); }
     var timer = null;
     // Keyboard: focus moves with the step (it never drops to the page body), and Escape cancels.
@@ -9186,13 +10192,14 @@
     function ask() {
       // Never during another task: Magic Port clicks a visible "Cancel" by text,
       // and this step shows one.
-      if (_mpRun || _akBusy || (typeof ppBusy === "function" && ppBusy())) { toast("Another PromptPort task is running — wait for it to finish.", null, "info"); return; }
+      if (_mpRun || _akBusy || (typeof ppBusy === "function" && ppBusy())) { toast("Another PromptPort task is running. Wait for it to finish.", null, "info"); return; }
       var n = (akRead() || []).length;
       if (!n) { toast("There are no post-call analysis keys to remove.", null, "info"); return; }
+      var at = ppHere();
       wrap.textContent = "";
       var yes = akMakeBtn("Yes, remove " + n + " key" + (n === 1 ? "" : "s"), like, function () {
         clearTimeout(timer); yes.disabled = true; no.disabled = true;   // running: neither can be pressed again
-        akRemoveAll().then(idle, idle);
+        akRemoveAll(at).then(idle, idle);
       });
       yes.style.background = red; yes.style.borderColor = red; yes.style.color = "#fff";
       if (pushRight) yes.style.marginLeft = "auto";
@@ -9208,16 +10215,19 @@
     idle();
     return wrap;
   }
+  // Our own two wraps only: older builds use data-pp-ak-wrap / -rm (and remove
+  // every one of those on the page), a newer copy has its own id in there.
+  var AK_WRAP = '[data-pp7-ak-wrap="' + PP_ME + '"]', AK_RM = '[data-pp7-ak-rm="' + PP_ME + '"]';
   function akEnsureButtons() {
     try {
       if (!ppOn("keys")) {   // switched off: take our buttons off the card (not mid-task)
-        if (!_akBusy) [].forEach.call(document.querySelectorAll("[data-pp-ak-wrap],[data-pp-ak-rm]"), function (n) { n.remove(); });
+        if (!_akBusy) [].forEach.call(document.querySelectorAll(AK_WRAP + "," + AK_RM), function (n) { n.remove(); });
         return;
       }
       if (!ppInApp()) return;
       // Off the analysis page: nothing to add, and no scan of the page's buttons.
       if (!(akPlatform() === "rezolv" ? akRezolvRoot() : akRinggBox())) return;
-      var w0 = document.querySelector("[data-pp-ak-wrap]"), r0 = document.querySelector("[data-pp-ak-rm]");
+      var w0 = document.querySelector(AK_WRAP), r0 = document.querySelector(AK_RM);
       if (w0 && w0.isConnected && r0 && r0.isConnected) return;
       // the page re-drew one of them: take both out and add them again together
       if (w0) w0.remove();
@@ -9231,7 +10241,7 @@
         var tbar = like.parentElement;
         var note = [].slice.call(tbar.children).filter(function (c) { return /(^|\s)ml-auto(\s|$)/.test(String(c.className || "")); })[0] || null;
         var wrap = document.createElement("span");
-        wrap.setAttribute("data-pp-ak-wrap", "1");
+        wrap.setAttribute("data-pp7-ak-wrap", PP_ME);
         wrap.style.display = "contents";
         wrap.appendChild(akMakeBtn("Export keys", like, akExport, "lucideDown"));
         wrap.appendChild(akMakeBtn("Import keys", like, function () { akPick(akImportFile); }, "lucideUp"));
@@ -9243,7 +10253,7 @@
         if (!akRinggBox() || !like || !like.parentElement) return;
         var bar = like.parentElement;
         var span = document.createElement("span");
-        span.setAttribute("data-pp-ak-wrap", "1");
+        span.setAttribute("data-pp7-ak-wrap", PP_ME);
         span.style.display = "contents";
         span.appendChild(akMakeBtn("Export keys", like, akExport, "down"));
         span.appendChild(akMakeBtn("Import keys", like, function () { akPick(akImportFile); }, "up"));
@@ -9258,8 +10268,25 @@
     akEnsureButtons();
     try { akRinggWatchSave(); } catch (e) {}
     // Magic Port clicks a visible "Cancel" by text: never leave ours showing during a run
-    try { var rmw = _mpRun && document.querySelector("[data-pp-ak-rm]"); if (rmw && rmw._akAsking && rmw._akIdle) rmw._akIdle(); } catch (e) {}
+    try { var rmw = _mpRun && document.querySelector(AK_RM); if (rmw && rmw._akAsking && rmw._akIdle) rmw._akIdle(); } catch (e) {}
   }, 800);
+
+  RS_EXTRA.push(`
+/* ===== gentle loops: the icons of an open card move all the time, neighbours out of step.
+   Transform only, nothing runs while no card is open, and it all waits in a hidden tab
+   (data-pp-hidden) and stays still under reduced motion. ===== */
+.rs-dz-arrow{transform-origin:center}
+.rs-dropzone:not(:disabled):not([aria-disabled="true"]) .rs-dz-arrow,.rs-dropzone.over .rs-dz-arrow,
+:is(.rs-btn,.rs-textbtn):not(:disabled):not([aria-disabled="true"])>.rs-im-mv.up{animation:rs-up 1.6s ease-in-out infinite}
+:is(.rs-btn,.rs-textbtn):not(:disabled):not([aria-disabled="true"])>.rs-im-mv.dn{animation:rs-dn 1.6s ease-in-out infinite}
+:is(.rs-btn,.rs-textbtn):not(:disabled):not([aria-disabled="true"])>:is(.rs-im-mv.turn,.rs-fr-turn),.rs-ex-foot .rs-textbtn:not(:disabled):not([aria-disabled="true"]) svg{animation:rs-turn 1.8s ease-in-out infinite}
+.rs-btn:not(:disabled):not([aria-disabled="true"])>.rs-fr-seek{animation:rs-seek 1.8s ease-in-out infinite}
+:is(.rs-btn,.rs-textbtn):not(:disabled):not([aria-disabled="true"])>:is(.rs-im-mv.idle,.rs-fr-idle),.rs-btn-primary.rs-mp-go:not(:disabled):not([aria-disabled="true"]) svg,.rs-im-file>svg,
+:is(.rs-ex-sic,.rs-im-ic,.rs-im .rs-diff-dot,.rs-fr-bic,.rs-mp-ic) svg{transform-origin:center;animation:rs-idle 1.8s ease-in-out infinite}
+.rs-im-file>svg,:nth-child(4n+2)>:is(.rs-ex-sic,.rs-im-ic,.rs-fr-bic,.rs-mp-ic) svg,.rs-diff:nth-child(4n+2) .rs-diff-dot svg{animation-delay:.25s}
+:nth-child(4n+3)>:is(.rs-ex-sic,.rs-im-ic,.rs-fr-bic,.rs-mp-ic) svg,.rs-diff:nth-child(4n+3) .rs-diff-dot svg,.rs-ex-foot .rs-textbtn svg{animation-delay:.5s}
+:nth-child(4n)>:is(.rs-ex-sic,.rs-im-ic,.rs-fr-bic,.rs-mp-ic) svg,.rs-diff:nth-child(4n) .rs-diff-dot svg,.rs-row>.rs-btn+.rs-btn>svg{animation-delay:.75s}
+`);
 
 
   // ---- boot ---------------------------------------------------------------
@@ -9285,7 +10312,7 @@
     // time the panel is drawn); Export and Find redraw, or close when all off.
     var keepOpen = UI.card && ppPanelOn() && ppInApp() && currentTab !== "export" && !(currentTab === "find" && !ppOn("prompt"));
     if (panelChanged && keepOpen) {   // just drop a Find tab whose tool went off
-      try { [].forEach.call(UI.card.querySelectorAll(".rs-tab"), function (t) { if (/^find$/i.test((t.textContent || "").trim())) t.style.display = ppOn("prompt") ? "" : "none"; }); } catch (e) {}
+      dockSync();
     }
     if (panelChanged && !keepOpen) {
       _appPath = null;
@@ -9295,8 +10322,33 @@
       if (wasOpen && ppPanelOn() && ppInApp()) openPanel();
     }
     akEnsureButtons();
+    dockSync();
   }
   try { window.PPSettings.onChange(ppApplySwitches); } catch (e) {}
+  // Another copy of PromptPort takes over only when nothing runs here and no
+  // report waits to be read. (Asked only while another copy waits, or once the
+  // main switch went off here.)
+  function ppReportOpen() {   // on screen: an import / keys / Magic Port report, or how a replace ended
+    if (!UI.card) return false;
+    if (currentTab === "import") return !!UI.card.querySelector(".rs-donehead");
+    var r = currentTab === "find" && UI.card.querySelector(".rs-fr-result");
+    return !!(r && r._ppEnd);
+  }
+  function ppReportKept(asked) {   // waiting behind a dock button; switched off, that button is gone
+    if (!ppPanelOn()) return false;
+    if (_pendingMp || _pendingResults) return true;
+    if (!asked || !_frLeft || !ppOn("prompt")) return false;
+    if (!_frLeft.told) { _frLeft.told = true; toast(_frLeft.what + (_frLeft.moved ? " stopped" : " finished") + ". Open Find to review.", null, "info"); }
+    return true;
+  }
+  function ppToastShown() {   // some outcomes are told only in a toast; it goes by itself or by its Dismiss
+    return !!UI.root && [].some.call(UI.root.querySelectorAll(".rs-toast,.rs-inline-toast"), function (t) { return t.getClientRects().length > 0; });
+  }
+  try {
+    window.PPSettings.holdWhile(function (asked) {
+      return _mpRun || _akBusy || ppBusy() || _dashSaving || ppReportOpen() || ppReportKept(asked) || ppToastShown();
+    });
+  } catch (e) {}
   var ppBoot = function () {
     _swLast = [ppPanelOn(), ppOn("prompt"), ppOn("magic")].join();
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", ensureUI);

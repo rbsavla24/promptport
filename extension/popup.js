@@ -15,10 +15,13 @@
     $("state").textContent = st.on ? "ON" : "OFF";
     $("off").hidden = st.on;
     $("tools").hidden = !st.on;
+    if (!st.on) $("newer").hidden = true;
     TOOLS.forEach(function (k) { set($("sw-" + k), st[k]); });
     var n = BOT.filter(function (k) { return st[k]; }).length;
     set($("sw-all"), n === BOT.length);
-    $("d-all").textContent = n === BOT.length || n === 0 ? "All three bot tools" : n + " of 3 bot tools on";
+    var part = n > 0 && n < BOT.length;   // shown on the row only when some, not all, are on
+    $("d-all").textContent = part ? n + " of 3 bot tools on" : "All three bot tools";
+    $("d-all").className = part ? "part" : "sr-only";
     if (loaded) $("tools").removeAttribute("aria-busy");
   }
   var NAMES = { on: "PromptPort", prompt: "Main Prompt", keys: "Post Call Analysis", magic: "Magic Port", audio: "Call recording" };
@@ -41,7 +44,22 @@
     $("sw-" + k).addEventListener("click", function () { st[k] = !st[k]; save(); say(NAMES[k] + " " + (st[k] ? "on" : "off")); });
   });
 
-  S.ready.then(function () { loaded = true; st = S.all(); draw(); });
+  // Two copies of PromptPort: does the open page use a newer one? Only this
+  // copy's own script on that page is asked (no answer: nothing is shown).
+  function askPage() {
+    try {
+      chrome.tabs.query({ active: true, currentWindow: true }, function (t) {
+        if (chrome.runtime.lastError || !t || !t[0]) return;
+        chrome.tabs.sendMessage(t[0].id, { ppCopy: 1 }, function (r) {
+          if (chrome.runtime.lastError) return;
+          $("newer").hidden = !(st.on && r && r.newer);
+        });
+      });
+    } catch (e) {}
+  }
+
+  S.ready.then(function () { loaded = true; st = S.all(); draw(); askPage(); });
+  S.onChange(function () { setTimeout(askPage, 300); });   // the page follows the switch first
   S.onChange(function () { if (loaded) { st = S.all(); draw(); say("Switches changed in another window"); } });   // changed in another window
   draw();
 })();

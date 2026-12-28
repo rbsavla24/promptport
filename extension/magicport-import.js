@@ -210,11 +210,14 @@
   // opts.once: no escalation -- ONE pointer/mouse press (pressSequence ends in a
   // click), never a re-press, Enter or form submit; the caller's own retry loop
   // decides whether to press again (after its duplicate check).
+  // Never pressed once the page is on another bot / the login page: the caller's
+  // own isAuthRedirect() check then ends the step.
   async function pressAdd(getBtn, done, opts) {
     var d = dom();
     if (opts && opts.once) {
       var b1 = getBtn();
       for (var w1 = 0; w1 < 12 && b1 && (b1.disabled || b1.getAttribute("aria-disabled") === "true"); w1++) { await sleep(250); b1 = getBtn(); }
+      if (d.isAuthRedirect()) return false;
       if (!b1) return done();
       d.pressSequence(b1);
       await d.waitFor(done, 2000, 150);
@@ -223,6 +226,7 @@
     for (var a = 0; a < 4; a++) {
       var b = getBtn();
       for (var w = 0; w < 12 && b && (b.disabled || b.getAttribute("aria-disabled") === "true"); w++) { await sleep(250); b = getBtn(); }
+      if (d.isAuthRedirect()) return false;
       if (!b) return done();
       if (a === 0) d.clickEl(b);
       else if (a === 1) d.pressSequence(b);
@@ -236,8 +240,8 @@
   }
 
   function tabFail(section, label) {
-    if (isV2()) return fail(section, "the '" + v2Label(label) + "' section could not be opened" + (gotoTab.lastWhy ? " — " + gotoTab.lastWhy : ""));
-    return fail(section, "the '" + label + "' tab could not be selected" + (gotoTab.lastWhy ? " — " + gotoTab.lastWhy : ""));
+    if (isV2()) return fail(section, "the '" + v2Label(label) + "' section could not be opened" + (gotoTab.lastWhy ? ": " + gotoTab.lastWhy : ""));
+    return fail(section, "the '" + label + "' tab could not be selected" + (gotoTab.lastWhy ? ": " + gotoTab.lastWhy : ""));
   }
 
   // Which top-level tab is showing right now (one of DASH2_TABS), or "".
@@ -320,7 +324,7 @@
   // it after each step, so a rejected save fails THAT step (whoever pressed it).
   var v2SaveLog = [];
   function v2Reject(text) { return "Save rejected: " + (text || "the dashboard refused the save"); }
-  function v2Unconfirmed(label) { return "The dashboard didn't confirm the save — check " + v2Label(label) + " by hand"; }
+  function v2Unconfirmed(label) { return "The dashboard didn't confirm the save. Check " + v2Label(label) + " by hand"; }
   // Only texts that are about a SAVE failing count (an unrelated error toast,
   // e.g. "Couldn't load usage stats", never fails a save).
   var V2_SAVE_FAIL_RE = /couldn['’]?t save|can['’]?t save|could not save|cannot save|not saved|failed to save|save failed|fix \d+ fields? in/i;
@@ -345,6 +349,8 @@
   async function v2SaveOnce() {
     var d = dom();
     await v2WaitIdle(45000);
+    // the page changed bot while waiting: its Save is not ours to press
+    if (d.isAuthRedirect()) return { state: "failed", text: "the page was left before the Save" };
     var snap = null; try { snap = d.toastSnapshot ? d.toastSnapshot() : null; } catch (e) {}
     var res = await d.v2SaveAll(15000);
     if (res.state === "none" || res.state === "saved") return res;
@@ -394,6 +400,7 @@
     var d = dom();
     await v2WaitIdle(30000);
     for (var a = 0; a < 3 && d.v2SaveBar(); a++) {
+      if (d.isAuthRedirect()) return false;   // another bot's changes: never discarded
       var bar = d.v2SaveBar();
       var btn = [].slice.call(bar.querySelectorAll("button")).filter(function (b) { return d.norm(b.textContent) === "Discard"; })[0];
       if (!btn) return false;
@@ -403,7 +410,7 @@
       var dlg = [].slice.call(document.querySelectorAll("[role='alertdialog'],[role='dialog']")).filter(function (x) {
         return d.visible(x) && [].slice.call(x.querySelectorAll("button")).some(function (b) { return /^discard\b/i.test(d.norm(b.textContent)); });
       })[0];
-      if (dlg) {
+      if (dlg && !d.isAuthRedirect()) {
         var ok = [].slice.call(dlg.querySelectorAll("button")).filter(function (b) { return /^discard\b/i.test(d.norm(b.textContent)); }).pop();
         d.clickEl(ok); await sleep(500);
       }
@@ -445,7 +452,7 @@
   // this tab and none needed, or the Save was greyed out: nothing to save).
   var SAVE_OK_RE = /saved|updated|success/i;
   function unconfirmedMsg(label) {
-    return "The dashboard didn't confirm the save \u2014 check " + label + " by hand";
+    return "The dashboard didn't confirm the save. Check " + label + " by hand";
   }
   function pushOnce(arr, v) { if (arr.indexOf(v) === -1) arr.push(v); }
   // A language picker's "no language" choice / an empty secondary language.
@@ -467,7 +474,7 @@
   // The failed item for a Save the dashboard refused (old UI), or "".
   function saveRejected(label) {
     return lastOldSave && lastOldSave.state === "fail"
-      ? label + " \u2014 Save rejected: " + (lastOldSave.text || "the dashboard refused the save") : "";
+      ? label + ": Save rejected: " + (lastOldSave.text || "the dashboard refused the save") : "";
   }
   function saveBtnOff(b) { return !!(b && (b.disabled || b.getAttribute("aria-disabled") === "true")); }
   // Old UI: press a Save and read the dashboard's answer.
@@ -485,6 +492,7 @@
     // still validating a moment first.
     for (var w = 0; w < 8 && saveBtnOff(b); w++) { await sleep(250); b = find() || b; }
     if (saveBtnOff(b)) return { state: "disabled", text: "" };
+    if (d.isAuthRedirect()) return { state: "none", text: "" };   // the caller's own check then ends the step
     var before = d.toastSnapshot();
     press(b);
     var res = await d.waitToastResult(re, ms, before);
@@ -571,7 +579,7 @@
   function withErr(name, r) { return r && r.error ? name + " (error: " + r.error + ")" : name; }
   // Is `name` (bare, or with a reason after it) already among the failed lines?
   function failedHas(list, name) {
-    return list.some(function (l) { l = String(l); return l === name || l.indexOf(name + " (") === 0 || l.indexOf(name + " \u2014") === 0; });
+    return list.some(function (l) { l = String(l); return l === name || l.indexOf(name + " (") === 0 || l.indexOf(name + ":") === 0; });
   }
 
   // ========================================================================
@@ -697,7 +705,7 @@
     // The list itself never came back (no chips at all, though there were
     // some before the save): that is "couldn't confirm", not "not there".
     if (!vr.ok && !actual.length && chipsBeforeSave && !rejected) {
-      pushOnce(warnings, "Couldn't confirm " + DASH2_TABS.variables + ": the list did not show after the save — check it by hand");
+      pushOnce(warnings, "Couldn't confirm " + DASH2_TABS.variables + ": the list did not show after the save. Check it by hand");
       vr = { ok: true, expectedCount: vr.expectedCount, actualCount: vr.actualCount, missing: [] };
       actual = [];
     }
@@ -855,7 +863,7 @@
       if (key !== v.name) renamed.push({ from: v.name, to: key });
       if (srcByKey[key]) {
         // two source names land on the same key: one variable
-        notes.push("Variables '" + srcByKey[key] + "' and '" + v.name + "' are both stored as '" + key + "' on this dashboard — one variable.");
+        notes.push("Variables '" + srcByKey[key] + "' and '" + v.name + "' are both stored as '" + key + "' on this dashboard, so there is one variable.");
         if (wantByKey[key] !== wantType) failedItems.push(v.name + " (type " + wantType + " clashes with '" + srcByKey[key] + "' (" + wantByKey[key] + "), both stored as " + key + ")");
         var fx = v2VarForm(); if (fx) d.setReactInput(fx.input, "");
         continue;
@@ -878,7 +886,9 @@
         await pressAdd(function () { var x = v2VarForm(); return x && x.add; }, function () {
           var x = v2VarForm(); return !!rowOf(key) || !!(x && x.exists) || !!(x && !x.input.value);
         });
+        if (d.isAuthRedirect()) return authStop("variables");
         await d.waitFor(function () { return !!rowOf(key); }, 2000, 150);
+        if (d.isAuthRedirect()) return authStop("variables");   // the rows are another bot's: never remove one
         if (!rowOf(key)) {
           // The app stored it under another key than guessed (its helper text was
           // late): exactly one new row after this Add is this variable.
@@ -903,7 +913,7 @@
         if (fb && fb.exists) { why = "the dashboard refused it: " + (fb.help || "already exists"); d.setReactInput(fb.input, ""); break; }
         why = "Add did not take";
       }
-      if (why) failedItems.push(v.name + (key !== v.name ? " (stored as " + key + ")" : "") + " — " + why);
+      if (why) failedItems.push(v.name + (key !== v.name ? " (stored as " + key + ")" : "") + ": " + why);
       await sleep(120);
     }
     if (d.isAuthRedirect()) return authStop("variables");
@@ -915,7 +925,7 @@
     if (notSaved) {
       // Nothing of this section reached the server: no "created", every add listed.
       var lines = added.map(function (k) { return k + " (added on the page, but NOT saved)"; });
-      var head = (sv.state === "unconfirmed") ? "The Save didn't finish — the variables are still unsaved on the page" : v2Reject(sv.text);
+      var head = (sv.state === "unconfirmed") ? "The Save didn't finish. The variables are still unsaved on the page" : v2Reject(sv.text);
       return withWarnings({ section: "variables", ok: false, reason: head, saved: sv.state,
         expected: Object.keys(srcByKey).length, actual: before.length, missing: [], created: 0,
         alreadyPresent: alreadyPresent, renamed: renamed, extras: [], leftovers: [], notes: notes,
@@ -935,16 +945,16 @@
     var missing = [];
     want.forEach(function (k) {
       var src = srcByKey[k], label = src + (k !== src ? " (stored as " + k + ")" : "");
-      var already = failedItems.some(function (l) { return l.indexOf(src + " ") === 0 || l === src; });
+      var already = failedHas(failedItems, src);
       if (actual.indexOf(k) === -1 && blind) {
         // a confirmed Save: a warning; no confirmation at all: a failure
-        if (!already && sv.state === "saved") pushOnce(warnings, "Variables: couldn't confirm " + label + " after the save (the list didn't show in time) — check it by hand");
-        else if (!already) { missing.push(src); failedItems.push(label + " — couldn't confirm it after the save (the list didn't show) — check it by hand"); }
+        if (!already && sv.state === "saved") pushOnce(warnings, "Variables: couldn't confirm " + label + " after the save (the list didn't show in time). Check it by hand");
+        else if (!already) { missing.push(src); failedItems.push(label + ": couldn't confirm it after the save (the list didn't show). Check it by hand"); }
         return;
       }
-      if (actual.indexOf(k) === -1) { missing.push(src); if (!already) failedItems.push(label + " — not on the dashboard after the save"); return; }
+      if (actual.indexOf(k) === -1) { missing.push(src); if (!already) failedItems.push(label + ": not on the dashboard after the save"); return; }
       if (typeOf[k] && typeOf[k] !== wantByKey[k] && !already)
-        failedItems.push(label + " (type: want " + wantByKey[k] + ", got " + typeOf[k] + (before.indexOf(k) !== -1 ? " — already on the destination, left as is" : "") + ")");
+        failedItems.push(label + " (type: want " + wantByKey[k] + ", got " + typeOf[k] + (before.indexOf(k) !== -1 ? "; already on the destination, left as is" : "") + ")");
       var n = actual.filter(function (x) { return x === k; }).length;
       if (n > 1) failedItems.push("duplicate variable x" + n + ": " + k);
     });
@@ -961,6 +971,7 @@
   }
 
   // ---- 4. Custom Analysis: prompt + keys (REQ-2) -------------------------
+  var BLANK_PROMPT_NOTE = "Analysis System Prompt: the source prompt is empty. The destination's prompt was left as is.";
   async function dash2Analysis(analysis, ctx) {
     var d = dom();
     if (d.isAuthRedirect()) return authStop("analysis");
@@ -991,9 +1002,9 @@
     }
     // An empty / whitespace-only / empty-editor ("<p></p>") source prompt is
     // nothing to write: pasting it would CLEAR the destination's prompt.
-    var promptSrcText = String(analysis.prompt || "").replace(/<[^>]*>/g, " ").replace(/&nbsp;|&#160;|&#xa0;|\u00a0/gi, " ").trim();
-    if (analysis.prompt && !promptSrcText) aNotes.push("Analysis System Prompt: the source prompt is empty — the destination's prompt was left as is.");
-    if (analysis.prompt && promptSrcText) {
+    var promptBlank = window.MagicPort.blankPrompt(analysis.prompt);
+    if (analysis.prompt && promptBlank) aNotes.push(BLANK_PROMPT_NOTE);
+    if (!promptBlank) {
       if (typeof ctx.pasteTipTap !== "function") {
         promptOk = false;
         promptWhy = "no prompt writer hook";
@@ -1167,7 +1178,7 @@
     // The key list itself never came back (there were keys before the save,
     // none now): "couldn't confirm", not "not there".
     if (!kr.ok && !aRejected && keysBeforeSave && !listDash2AnalysisKeyNames().length) {
-      pushOnce(warnings, "Couldn't confirm the " + DASH2_TABS.analysis + " keys: the list did not show after the save — check them by hand");
+      pushOnce(warnings, "Couldn't confirm the " + DASH2_TABS.analysis + " keys: the list did not show after the save. Check them by hand");
       kr = { ok: true, wrong: [] };
     }
     var failedAll = failedKeys.slice();
@@ -1187,10 +1198,10 @@
       var want = x.required !== false;
       if (got !== want) {
         failedAll.push(x.name + " (Required: want " + (want ? "Required" : "Optional") + ", got " + (got ? "Required" : "Optional") +
-          (keysBefore[x.name] ? " — already on the destination, left as is" : "") + ")");
+          (keysBefore[x.name] ? "; already on the destination, left as is" : "") + ")");
       }
     });
-    if (!promptOk) failedAll.push("System Prompt (analysis)" + (promptWhy ? " — " + promptWhy : ""));
+    if (!promptOk) failedAll.push("System Prompt (analysis)" + (promptWhy ? ": " + promptWhy : ""));
     // The System Prompt, read back once the save is done (the page re-renders
     // from the server's copy; a slow save used to wipe the pasted text unseen).
     if (promptWant !== null && !aRejected) {
@@ -1201,8 +1212,8 @@
         if (gotP === promptWant) break;
         await sleep(500);
       }
-      if (gotP === null) pushOnce(warnings, "Couldn't confirm the " + DASH2_TABS.analysis + " System Prompt: its editor did not show after the save — check it by hand");
-      else if (gotP !== promptWant) failedAll.push("System Prompt (analysis) — reads differently after the save" + (gotP ? "" : " (empty)"));
+      if (gotP === null) pushOnce(warnings, "Couldn't confirm the " + DASH2_TABS.analysis + " System Prompt: its editor did not show after the save. Check it by hand");
+      else if (gotP !== promptWant) failedAll.push("System Prompt (analysis): reads differently after the save" + (gotP ? "" : " (empty)"));
     }
     if (wantModel) {
       if (!modelFailed.length) verifyModelPair("Analysis LLM", analysisModelBox(), wantModel, modelFailed);
@@ -1452,7 +1463,7 @@
     same.forEach(function (_, k) { if (k !== origK) order.push(k); });
     if (!M) {
       if (!(await pickProv(order[0]))) failed.push(who + " provider → " + P + " (did not take)");
-      else if (same.length > 1) notes.push(who + ": " + same.length + " providers are named '" + P + "' on this dashboard — the source names no model, so " + (origK !== -1 ? "the current one was kept" : "the first was picked") + "; check it by hand.");
+      else if (same.length > 1) notes.push(who + ": " + same.length + " providers are named '" + P + "' on this dashboard. The source names no model, so " + (origK !== -1 ? "the current one was kept" : "the first was picked") + "; check it by hand.");
       return {};
     }
     var chosen = -1, offeredBy = [];
@@ -1469,7 +1480,7 @@
         (off.length ? "; it offers: " + off.slice(0, 12).join(", ") : "") + ")");
       // put the destination back as it was (a cleared model would be saved)
       if (!(await restore())) {
-        failed.push(who + ": the previous provider/model could not be put back — not saved; check it by hand");
+        failed.push(who + ": the previous provider/model could not be put back. Not saved: check it by hand");
         return { abandon: true };
       }
       return {};
@@ -1477,11 +1488,11 @@
     var r2 = await d.v2PickCombo(gm, M, { force: true });
     if (!r2.ok) {
       failed.push(who + " model → " + M + " (not set; shows '" + (d.v2ComboValue(gm()) || "empty") + "')");
-      if (!(await restore())) { failed.push(who + ": the previous provider/model could not be put back — not saved; check it by hand"); return { abandon: true }; }
+      if (!(await restore())) { failed.push(who + ": the previous provider/model could not be put back. Not saved: check it by hand"); return { abandon: true }; }
       return {};
     }
     if (same.length > 1)
-      notes.push(who + ": " + same.length + " providers are named '" + P + "' on this dashboard — used the " + (chosen === origK ? "current one" : "one listed #" + (same[chosen] + 1)) + ", whose models include '" + M + "'.");
+      notes.push(who + ": " + same.length + " providers are named '" + P + "' on this dashboard. Used the " + (chosen === origK ? "current one" : "one listed #" + (same[chosen] + 1)) + ", whose models include '" + M + "'.");
     return {};
   }
   async function v2SetAnalysisModel(provBtn, modelBtn, want, failed, notes) {
@@ -1497,9 +1508,11 @@
     function provBtn() { return d.v2Combo(v2AnalysisRoot(), "Provider"); }
     function modelBtn() { return d.v2Combo(v2AnalysisRoot(), "Model"); }
 
-    // 1. System Prompt (an empty source never clears it: the server ignores "")
-    var promptWant = null, promptWhy = "";
-    if (analysis.prompt) {
+    // 1. System Prompt (an empty or blank source never clears it: a blank one
+    // is not pasted at all, "" the server ignores)
+    var promptWant = null, promptWhy = "", promptBlank = window.MagicPort.blankPrompt(analysis.prompt);
+    if (analysis.prompt && promptBlank) notes.push(BLANK_PROMPT_NOTE);
+    if (!promptBlank) {
       if (typeof ctx.pasteTipTap !== "function") promptWhy = "no prompt writer hook";
       else if (!promptEd()) promptWhy = "editor not found";
       else {
@@ -1511,7 +1524,8 @@
         if (pOk) promptWant = v2Text(promptEd()); else promptWhy = "paste failed";
       }
     }
-    if (promptWhy) failed.push("System Prompt (analysis) — " + promptWhy);
+    if (d.isAuthRedirect()) return authStop("analysis");
+    if (promptWhy) failed.push("System Prompt (analysis): " + promptWhy);
 
     // 2. Model (2-field source only). null = the dashboard default, which this
     // dashboard can't go back to once a model is set: say so, change nothing.
@@ -1523,7 +1537,7 @@
     else if (analysis.model === null) {
       var curM = d.v2ComboValue(modelBtn());
       if (curM) notes.push("Post-call analysis model: the source uses the dashboard default, but this bot already has " +
-        (d.v2ComboValue(provBtn()) ? d.v2ComboValue(provBtn()) + " / " : "") + curM + " — the model can't be reset to the default on this dashboard; left as is.");
+        (d.v2ComboValue(provBtn()) ? d.v2ComboValue(provBtn()) + " / " : "") + curM + ". The model can't be reset to the default on this dashboard, so it was left as is.");
     }
 
     // 3. Keys
@@ -1546,10 +1560,11 @@
       // a slow page that hasn't lower-cased it yet: give it a little longer, so a
       // name is never added once as typed ("Key_1") and again lower-cased
       if (!plainName) { var fx = v2KeyForm(); if (fx && /[A-Z]/.test(fx.input.value)) await d.waitFor(function () { var x = v2KeyForm(); return x && !/[A-Z]/.test(x.input.value); }, 600, 25); }
+      if (d.isAuthRedirect()) return authStop("analysis");
       var f0 = v2KeyForm();
       var key = (f0 && f0.input.value) || String(k.name).toLowerCase();   // the app lower-cases as you type
       if (srcBy[key]) {
-        notes.push("Analysis keys '" + srcBy[key] + "' and '" + k.name + "' are the same key ('" + key + "') on this dashboard — one key.");
+        notes.push("Analysis keys '" + srcBy[key] + "' and '" + k.name + "' are the same key ('" + key + "') on this dashboard, so there is one key.");
         if (wantBy[key].type !== wantType || wantBy[key].required !== wantReq)
           failed.push(k.name + " (clashes with '" + srcBy[key] + "': both are '" + key + "' here, with a different type or Required)");
         if (f0) d.setReactInput(f0.input, "");
@@ -1570,7 +1585,7 @@
           await d.waitFor(function () { var c = readV2AnalysisKeys()[key]; return !!c && c.required === wantReq; }, 2000, 150);
           var c2 = readV2AnalysisKeys()[key];
           if (c2 && c2.required === wantReq) toggled.push(key);
-          else failed.push(key + " (Required: could not switch to " + (wantReq ? "Required" : "Optional") + " — already on the destination)");
+          else failed.push(key + " (Required: could not switch to " + (wantReq ? "Required" : "Optional") + ", already on the destination)");
         }
         continue;
       }
@@ -1588,10 +1603,12 @@
         if (fa.input.value !== key) { d.setReactInput(fa.input, k.name); await d.waitFor(function () { var x = v2KeyForm(); return x && x.input.value === key; }, 150, 20); }
         // Type and Required keep the previous Add's values: set BOTH every time.
         var tr = await d.v2PickCombo(function () { var x = v2KeyForm(); return x && x.type; }, wantType);
+        if (d.isAuthRedirect()) return authStop("analysis");
         if (!tr.ok) { why = "Type " + wantType + " could not be chosen (" + (tr.why || "") + (tr.offered && tr.offered.length ? "; offered: " + tr.offered.join(", ") : "") + ")"; continue; }
         var fr = v2KeyForm();
         if (!fr || !fr.req) { why = "the Required switch was not found"; continue; }
         await d.v2SetSwitch(fr.req, wantReq);
+        if (d.isAuthRedirect()) return authStop("analysis");
         var fr2 = v2KeyForm();
         if (!fr2 || !fr2.req || (fr2.req.getAttribute("aria-checked") === "true") !== wantReq) { why = "the Required switch did not take"; continue; }
         // a late redraw may have emptied the name meanwhile: never press Add on a blank one
@@ -1602,7 +1619,9 @@
         await pressAdd(function () { var x = v2KeyForm(); return x && x.add; }, function () {
           var x = v2KeyForm(); return !!readV2AnalysisKeys()[key] || !!(x && x.flagged) || !!(x && !x.input.value);
         });
+        if (d.isAuthRedirect()) return authStop("analysis");
         await d.waitFor(function () { return !!readV2AnalysisKeys()[key]; }, 2000, 40);
+        if (d.isAuthRedirect()) return authStop("analysis");   // the rows are another bot's: never switch or remove one
         var row = readV2AnalysisKeys()[key];
         if (row && row.type === wantType) {
           if (row.required !== null && row.required !== wantReq && row.toggle) {
@@ -1621,7 +1640,7 @@
         if (fb && fb.flagged) { why = "the dashboard refused it (Key already added)"; d.setReactInput(fb.input, ""); break; }
         why = "Add did not take";
       }
-      if (why) failed.push(k.name + (key !== k.name ? " (as " + key + ")" : "") + " — " + why);
+      if (why) failed.push(k.name + (key !== k.name ? " (as " + key + ")" : "") + ": " + why);
       // the page empties the add row after an Add: let it, so a late clear can't wipe the next name
       if (!why && slowClears < 2) slowClears = (await d.waitFor(function () { var x = v2KeyForm(); return !x || !x.input.value; }, 400, 20)) ? 0 : slowClears + 1;
       await sleep(0);   // let the page breathe between keys (was 120 ms)
@@ -1635,7 +1654,7 @@
       if (renamed.length) notes.push("Analysis key names are lower case on this dashboard: " +
         renamed.map(function (r) { return r.from + " → " + r.to; }).join(", ") + ".");
       var nowKeys = readV2AnalysisKeys();
-      added = added.filter(function (x) { if (nowKeys[x]) return true; failed.push(x + " — no longer on the page"); return false; });
+      added = added.filter(function (x) { if (nowKeys[x]) return true; failed.push(x + ": no longer on the page"); return false; });
       return withWarnings({ section: "analysis", ok: !failed.length, saved: "left", wrong: [], count: keys.length,
         created: 0, createdNames: [], pendingNames: added.slice(), alreadyPresent: alreadyPresent, requiredChanged: [], renamed: renamed, leftovers: [],
         notes: notes, failedItems: failed }, warnings);
@@ -1650,7 +1669,7 @@
       renamed.map(function (r) { return r.from + " → " + r.to; }).join(", ") + ".");
     var notSaved = sv.state === "failed" || sv.state === "blocked" || sv.state === "discarded" || (sv.state === "unconfirmed" && !!d.v2SaveBar());
     if (notSaved) {
-      var head = (sv.state === "unconfirmed") ? "The Save didn't finish — the Post-call analysis changes are still unsaved on the page" : sv.state === "discarded" ? sv.text : v2Reject(sv.text);
+      var head = (sv.state === "unconfirmed") ? "The Save didn't finish. The Post-call analysis changes are still unsaved on the page" : sv.state === "discarded" ? sv.text : v2Reject(sv.text);
       var lines = added.map(function (x) { return x + " (added on the page, but NOT saved)"; })
         .concat(toggled.map(function (x) { return x + " (Required changed on the page, but NOT saved)"; }));
       if (promptWant !== null) lines.push("System Prompt (analysis) (written on the page, but NOT saved)");
@@ -1669,22 +1688,22 @@
     var wrong = [];
     want.forEach(function (x) {
       var src = srcBy[x], lab = src + (x !== src ? " (as " + x + ")" : ""), got = after[x];
-      if (failed.some(function (l) { return l.indexOf(src + " ") === 0; })) return;
+      if (failedHas(failed, src)) return;
       var wasThere = !!before[x];
       if (!got && blindA) {
-        if (sv.state === "saved") pushOnce(warnings, "Post-call analysis: couldn't confirm " + lab + " after the save (the list didn't show in time) — check it by hand");
-        else { wrong.push({ name: src, reason: "unconfirmed" }); failed.push(lab + " — couldn't confirm it after the save (the list didn't show) — check it by hand"); }
+        if (sv.state === "saved") pushOnce(warnings, "Post-call analysis: couldn't confirm " + lab + " after the save (the list didn't show in time). Check it by hand");
+        else { wrong.push({ name: src, reason: "unconfirmed" }); failed.push(lab + ": couldn't confirm it after the save (the list didn't show). Check it by hand"); }
         return;
       }
-      if (!got) { wrong.push({ name: src, reason: "missing" }); failed.push(lab + " — not on the dashboard after the save"); return; }
+      if (!got) { wrong.push({ name: src, reason: "missing" }); failed.push(lab + ": not on the dashboard after the save"); return; }
       if (got.type !== wantBy[x].type) {
         wrong.push({ name: src, want: wantBy[x].type, got: got.type });
-        failed.push(lab + " (type: want " + wantBy[x].type + ", got " + (got.type || "?") + (wasThere ? " — already on the destination; a key's type can't be changed in place" : "") + ")");
+        failed.push(lab + " (type: want " + wantBy[x].type + ", got " + (got.type || "?") + (wasThere ? "; already on the destination, and a key's type can't be changed in place" : "") + ")");
       }
       if (got.required !== null && got.required !== wantBy[x].required)
         failed.push(lab + " (Required: want " + (wantBy[x].required ? "Required" : "Optional") + ", got " + (got.required ? "Required" : "Optional") + ")");
     });
-    if (promptWant !== null && v2Text(promptEd()) !== promptWant) failed.push("System Prompt (analysis) — reads differently after the save");
+    if (promptWant !== null && v2Text(promptEd()) !== promptWant) failed.push("System Prompt (analysis): reads differently after the save");
     if (wantModel && !modelFailed.length) {
       var gp = d.v2ComboValue(provBtn()), gm = d.v2ComboValue(modelBtn());
       if (hasVal(wantModel.provider) && lc(gp) !== lc(wantModel.provider)) modelFailed.push("Analysis LLM provider: want " + wantModel.provider + ", reads '" + (gp || "empty") + "' after save");
@@ -1721,7 +1740,7 @@
     function hooksSec() { return document.querySelector('section[aria-label="Webhooks editor"]'); }
     if (NEW) {
       if (!(await d.v2GotoSection(d.V2_SECTIONS.events, function () { return !!hooksSec(); })))
-        return fail("events", "the 'Webhooks' section could not be opened" + (d.v2GotoSection.lastWhy ? " — " + d.v2GotoSection.lastWhy : ""));
+        return fail("events", "the 'Webhooks' section could not be opened" + (d.v2GotoSection.lastWhy ? ": " + d.v2GotoSection.lastWhy : ""));
       // the list GET lands after the section mounts: rows, or the empty state.
       // Until it has, nothing is created (a slow list would read "not there"
       // and make a duplicate).
@@ -1736,9 +1755,9 @@
         await d.waitFor(hooksLoaded, 5000, 250);
       }
       if (!hooksLoaded())
-        return { section: "events", ok: false, reason: "the webhook list didn't load — nothing was created, to avoid a duplicate",
+        return { section: "events", ok: false, reason: "the webhook list didn't load. Nothing was created, to avoid a duplicate",
           created: 0, createdNames: [], alreadyPresent: 0, expected: events.length, leftovers: [],
-          failedItems: events.map(function (e) { return e.url + " (not created — the webhook list didn't load; check Webhooks by hand)"; }) };
+          failedItems: events.map(function (e) { return e.url + " (not created: the webhook list didn't load; check Webhooks by hand)"; }) };
     } else if (!(await gotoTab(DASH2_TABS.events)))
       return tabFail("events", DASH2_TABS.events);
     if (d.isAuthRedirect()) return authStop("events");
@@ -1823,7 +1842,7 @@
 
     var failedHooks = [], createdCount = 0, alreadyPresent = 0, pendingHooks = [], notes = [];
     var createdUrls = [], namesDropped = [];
-    var SUB_NOT_LISTED = "submitted, not listed — check by hand (not re-sent, to avoid a duplicate)";
+    var SUB_NOT_LISTED = "submitted, not listed: check by hand (not re-sent, to avoid a duplicate)";
     var urlsBefore = subUrls();
     // rows per URL before the run: a duplicate the destination already had is
     // reported as such, never as one this run made
@@ -1847,8 +1866,8 @@
       if (exact) {
         want = DASH2_EVENT_ORDER.filter(function (e) { return (w.events || []).indexOf(e) !== -1; });
         var unknown = (w.events || []).filter(function (e) { return DASH2_EVENT_ORDER.indexOf(e) === -1; });
-        if (unknown.length) { failedHooks.push(w.url + " (unknown event(s): " + unknown.join(", ") + " — not created)"); continue; }
-        if (!want.length) { failedHooks.push(w.url + " (no events in the source — not created)"); continue; }
+        if (unknown.length) { failedHooks.push(w.url + " (unknown event(s): " + unknown.join(", ") + ", not created)"); continue; }
+        if (!want.length) { failedHooks.push(w.url + " (no events in the source, not created)"); continue; }
       }
       var eventsMatch = eventsMatchFor(w.url, want);
       var wName = d.norm(w.name || "");
@@ -1859,7 +1878,7 @@
       if (countFor(w.url) > 0 && eventsMatch()) { alreadyPresent++; continue; }
       if (countFor(w.url) > 0) {
         failedHooks.push(w.url + " (already subscribed with " + (eventsFor(w.url).join(", ") || "no events") +
-          " — expected " + (exact ? "exactly " : "") + want.join(", ") + "; left as is)");
+          "; expected " + (exact ? "exactly " : "") + want.join(", ") + "; left as is)");
         continue;
       }
 
@@ -2009,7 +2028,7 @@
 
       if (r.auth) return authStop("events");
       if (hookMoved) {
-        failedHooks.push(w.url + " (not created — " + hookMoved + ")");
+        failedHooks.push(w.url + " (not created: " + hookMoved + ")");
         return { section: "events", ok: false, stop: true, reason: hookMoved, created: createdCount, createdNames: createdUrls,
           alreadyPresent: alreadyPresent, expected: events.length, leftovers: [], notes: notes, failedItems: failedHooks };
       }
@@ -2023,8 +2042,8 @@
       } else if (!r.ok) {
         var nRows = countFor(w.url), got = eventsFor(w.url);
         if (!nRows && refusedWhy) failedHooks.push(w.url + " (the dashboard refused it: " + refusedWhy + ")");
-        else if (!nRows) failedHooks.push(w.url + " (not created" + (r.error ? " — error: " + r.error : "") + ")");
-        else if (nRows === 1) failedHooks.push(w.url + " (events: " + (got.join(", ") || "none") + " — expected " + want.join(", ") + ")");
+        else if (!nRows) failedHooks.push(w.url + " (not created" + (r.error ? ", error: " + r.error : "") + ")");
+        else if (nRows === 1) failedHooks.push(w.url + " (events: " + (got.join(", ") || "none") + "; expected " + want.join(", ") + ")");
         // more than one row is reported once by the duplicate check below
       }
       await sleep(400);
@@ -2041,7 +2060,7 @@
         }
         if (n === 1 && p.match()) createdCount++;
         else if (!n) failedHooks.push(p.w.url + " (" + SUB_NOT_LISTED + ")");
-        else if (n === 1) failedHooks.push(p.w.url + " (events: " + (eventsFor(p.w.url).join(", ") || "none") + " — expected " + p.want.join(", ") + ")");
+        else if (n === 1) failedHooks.push(p.w.url + " (events: " + (eventsFor(p.w.url).join(", ") || "none") + "; expected " + p.want.join(", ") + ")");
       });
     }
     // Duplicate check after a longer settle: the list lags its backend, and a
@@ -2054,14 +2073,14 @@
       if (seenUrl[ek]) return; seenUrl[ek] = true;
       var n = countFor(e.url), n0 = countBefore(e.url);
       if (n > 1 && n > n0) problems.push("duplicate subscription x" + n + ": " + e.url);
-      else if (n > 1) notes.push("Webhook " + e.url + " was already on the destination " + n + " times before the import — left as is (check by hand).");
+      else if (n > 1) notes.push("Webhook " + e.url + " was already on the destination " + n + " times before the import, and was left as is (check by hand).");
     });
     var srcUrls = events.map(function (e) { return normUrl(e.url); });
     var leftovers = urlsBefore.filter(function (u, ix) { return srcUrls.indexOf(normUrl(u)) === -1 && urlsBefore.indexOf(u) === ix; }).map(function (u) { return "Webhook: " + u; });
     // Webhook names: set where the Create dialog has a name box; otherwise the
     // dashboard names nothing and the source names are listed so they aren't lost.
     if (namesDropped.length)
-      notes.push("Webhook names can't be set on this dashboard (its Create dialog has only the URL and the events) — not carried over: " + namesDropped.join(", ") + ".");
+      notes.push("Webhook names can't be set on this dashboard (its Create dialog has only the URL and the events). Not carried over: " + namesDropped.join(", ") + ".");
     return {
       section: "events",
       ok: problems.length === 0,
@@ -2116,11 +2135,11 @@
           if (edsAfter.join("\u0001") === edsBefore.join("\u0001")) break;
           await sleep(500);
         }
-        if (edsAfter.length !== edsBefore.length) pushOnce(warnings, "Couldn't confirm the " + DASH2_TABS.prompt + ": its editors did not show after the save — check it by hand");
+        if (edsAfter.length !== edsBefore.length) pushOnce(warnings, "Couldn't confirm the " + DASH2_TABS.prompt + ": its editors did not show after the save. Check it by hand");
         else {
           var PNAMES = ["First Message", "Main Prompt"];
           edsBefore.forEach(function (t, ix) {
-            if (edsAfter[ix] !== t) { r.failedItems.push((edsBefore.length === 2 ? PNAMES[ix] : "Prompt editor " + (ix + 1)) + " — reads differently after the save" + (edsAfter[ix] ? "" : " (empty)")); r.ok = false; }
+            if (edsAfter[ix] !== t) { r.failedItems.push((edsBefore.length === 2 ? PNAMES[ix] : "Prompt editor " + (ix + 1)) + ": reads differently after the save" + (edsAfter[ix] ? "" : " (empty)")); r.ok = false; }
           });
         }
       }
@@ -2132,7 +2151,7 @@
       if (!r.saved) r.saved = "saved";   // the Save went through (warnings, if any, are listed)
       return withWarnings(r, warnings);
     }
-    return { section: "prompt", ok: false, reason: "the prompt writer isn't available — reload the page and run the migration again", failedItems: [] };
+    return { section: "prompt", ok: false, reason: "the prompt writer isn't available. Reload the page and run the migration again", failedItems: [] };
   }
   // Old UI: the text (whitespace removed) of each visible prompt editor, in order.
   function promptEditorTexts() {
@@ -2173,7 +2192,7 @@
     var want = cc.opening_line_interruptible;
     var b = interruptibleBox();
     if (!b) {
-      return { note: want ? "Call Config: opening_line_interruptible = true — no 'Interruptible' control under First Message on this dashboard; not migrated." : "" };
+      return { note: want ? "Call Config: opening_line_interruptible = true. No 'Interruptible' control under First Message on this dashboard; not migrated." : "" };
     }
     for (var a = 0; a < 3 && b && b.checked !== want; a++) {
       if (a === 0) d.clickEl(b.el); else d.pressSequence(b.el);
@@ -2220,7 +2239,7 @@
     if (wantIntr !== undefined) {
       var sw = v2InterruptibleSwitch();
       if (!sw) {
-        if (wantIntr) r.notes = (r.notes || []).concat(["Call Config: opening_line_interruptible = true — no 'Interruptible' switch under First message on this dashboard; not migrated."]);
+        if (wantIntr) r.notes = (r.notes || []).concat(["Call Config: opening_line_interruptible = true. No 'Interruptible' switch under First message on this dashboard; not migrated."]);
         wantIntr = undefined;
       } else {
         await d.v2SetSwitch(sw, wantIntr);
@@ -2238,8 +2257,8 @@
     var sv = await saveV2(LABEL, warnings);
     if (d.isAuthRedirect()) return authStop("prompt");
     if (sv.state === "failed" || sv.state === "blocked" || (sv.state === "unconfirmed" && d.v2SaveBar())) {
-      var line = sv.state === "unconfirmed" ? "The Save didn't finish — the prompt changes are still unsaved on the page" : v2Reject(sv.text);
-      if (hasTable && sv.state === "failed") line += " (the prompt contains a table; this dashboard is known to reject saves with tables — turn the table into a list and save by hand)";
+      var line = sv.state === "unconfirmed" ? "The Save didn't finish. The prompt changes are still unsaved on the page" : v2Reject(sv.text);
+      if (hasTable && sv.state === "failed") line += " (the prompt contains a table; this dashboard is known to reject saves with tables: turn the table into a list and save by hand)";
       r.ok = false; r.reason = line; r.saved = sv.state;
       r.failedItems = [line].concat(r.failedItems);
       return withWarnings(r, warnings);
@@ -2251,8 +2270,8 @@
     if (d.v2ActiveSection() !== (d.V2_SECTIONS || {}).prompt || !safeCall(V2_READY.prompt)) await gotoSectionV2(LABEL, { budgetMs: 6000 });
     await v2Settle(V2_READY.prompt);
     var post = v2PromptEditors();
-    if (pre.fm !== null && post.fm && v2Text(post.fm) !== pre.fm) { r.failedItems.push("First message — reads differently after the save"); r.ok = false; }
-    if (pre.mp !== null && post.mp && v2Text(post.mp) !== pre.mp) { r.failedItems.push("Main prompt — reads differently after the save"); r.ok = false; }
+    if (pre.fm !== null && post.fm && v2Text(post.fm) !== pre.fm) { r.failedItems.push("First message: reads differently after the save"); r.ok = false; }
+    if (pre.mp !== null && post.mp && v2Text(post.mp) !== pre.mp) { r.failedItems.push("Main prompt: reads differently after the save"); r.ok = false; }
     if (wantIntr !== undefined) {
       var s3 = v2InterruptibleSwitch();
       var on = s3 ? s3.getAttribute("aria-checked") === "true" : null;
@@ -2377,7 +2396,7 @@
     if (wantP && !wantS && curS && !NO_LANG_RE.test(curS)) {
       if (sameLang(wantP, curS) && curP && !NO_LANG_RE.test(curP) && !sameLang(curP, wantP)) {
         effS = curP;
-        notes.push("destination secondary language changed from " + curS + " to " + curP + " — it matched the new primary (source had none)");
+        notes.push("destination secondary language changed from " + curS + " to " + curP + ", because it matched the new primary (source had none)");
       } else notes.push(noSecondaryNote(curS));
     }
     if (wantP && effS && sameLang(wantP, curS) && sameLang(effS, curP)) {
@@ -2458,7 +2477,7 @@
       if (PHASES.indexOf(k) !== -1 || !Array.isArray(tools[k])) return;
       tools[k].forEach(function (t) {
         var nm = (t && (t.name || t.tool_name)) || "(unnamed)";
-        unknownPhase.push(k + ": " + nm + " (unknown tool phase '" + k + "' — not created)");
+        unknownPhase.push(k + ": " + nm + " (unknown tool phase '" + k + "', not created)");
       });
     });
     if (!PHASES.some(function (p) { return (tools[p] || []).length; }))
@@ -2468,7 +2487,7 @@
     var NEW = !!(d.v2IsNewUi && d.v2IsNewUi());
     if (NEW) {
       if (!(await d.v2GotoSection(d.V2_SECTIONS.tools, function () { return !!toolsSec(); })))
-        return fail("tools", "the 'Tools' section could not be opened" + (d.v2GotoSection.lastWhy ? " — " + d.v2GotoSection.lastWhy : ""));
+        return fail("tools", "the 'Tools' section could not be opened" + (d.v2GotoSection.lastWhy ? ": " + d.v2GotoSection.lastWhy : ""));
     } else if (!(await gotoTab(DASH2_TABS.tools)))
       return tabFail("tools", DASH2_TABS.tools);
     if (d.isAuthRedirect()) return authStop("tools");
@@ -2483,7 +2502,7 @@
     function toolsMovedNow() { if (!toolsMoved) toolsMoved = movedWhy(ctx); return toolsMoved; }
     function uniqLine(v, i, a) { return a.indexOf(v) === i; }
     function toolsMovedOut(name) {
-      failed.push("Stopped" + (name ? " before saving tool '" + name + "'" : "") + " — " + toolsMoved);
+      failed.push("Stopped" + (name ? " before saving tool '" + name + "'" : "") + ": " + toolsMoved);
       return withWarnings({ section: "tools", ok: false, stop: true, reason: toolsMoved, created: created, createdNames: createdByPhase,
         disabled: disabledNames, alreadyPresent: alreadyPresent, failedItems: failed.concat(pendingVariableItems).filter(uniqLine),
         leftovers: leftovers, notes: toolNotes.filter(uniqLine) }, warnings);
@@ -2793,9 +2812,9 @@
       var src = item.source || "custom_args";
       var ref = src === "other" ? String(item.value || item.variable || "") : src + "." + (item.variable || item.value);
       return sectionLabel + ": " + item.key + " → " + ref + (src === "custom_args"
-        ? " (set this variable by hand — not in the picker)"
+        ? " (set this variable by hand: not in the picker)"
         : " (" + (src === "other" ? "an unknown variable source" : src + " is a 5-field platform source") +
-          " with no custom-variable equivalent here — set this row by hand)");
+          " with no custom-variable equivalent here: set this row by hand)");
     }
 
     // A visible leaf element (or role=option/menuitem) whose text equals `text`.
@@ -2974,16 +2993,16 @@
         var item = pairs[i];
         var typeLabel = NEW ? ((V2_ROW_LABELS[sectionLabel] || {})[item.kind] || (item.kind === "json" ? ROW_TYPE.json : null)) : ROW_TYPE[item.kind];
         if (NEW && !typeLabel && sectionLabel === "Path" && item.kind === "static") {
-          failed.push("Path: " + item.key + " (static path rows aren't offered on this dashboard — put the segment into the URL by hand)");
+          failed.push("Path: " + item.key + " (static path rows aren't offered on this dashboard: put the segment into the URL by hand)");
           continue;
         }
         if (!typeLabel) {
           // "dynamic" (or any other kind) has no Dash2 row type — flag, don't guess.
-          failed.push(sectionLabel + ": " + item.key + " (" + (item.kind || "unknown") + " — no matching row type on this dashboard)");
+          failed.push(sectionLabel + ": " + item.key + " (" + (item.kind || "unknown") + ": no matching row type on this dashboard)");
           continue;
         }
         if (item.kind === "json" && sectionLabel !== JSON_ONLY_IN) {
-          failed.push(sectionLabel + ": " + item.key + " (JSON rows exist only in Body — add it by hand)");
+          failed.push(sectionLabel + ": " + item.key + " (JSON rows exist only in Body: add it by hand)");
           continue;
         }
         var beforeInputs = [].slice.call(subPanel.querySelectorAll("input")).filter(function (x) { return d.visible(x); });
@@ -3033,7 +3052,7 @@
         await d.waitFor(function () { return newInputs().length >= needN; }, 3000, 150);
         var rowInputs = newInputs();
         if (!rowInputs.length) {
-          failed.push(sectionLabel + ": " + item.key + " (the new " + typeLabel + " did not appear — row not written)");
+          failed.push(sectionLabel + ": " + item.key + " (the new " + typeLabel + " did not appear, so the row was not written)");
           if (d.menuIsOpen()) await d.dismissMenu();
           continue;
         }
@@ -3046,7 +3065,7 @@
           await sleep(100);
           if (vKey && d.norm(vKey.value) !== d.norm(item.key)) { d.setReactInput(vKey, item.key); await sleep(150); }
           if (!vKey || d.norm(vKey.value) !== d.norm(item.key))
-            failed.push(sectionLabel + ": " + item.key + " (key did not take — reads '" + (vKey ? vKey.value : "") + "')");
+            failed.push(sectionLabel + ": " + item.key + " (key did not take, reads '" + (vKey ? vKey.value : "") + "')");
           if (NEW) {
             // the row's value is the NEW combobox in this sub-panel (never another row's)
             var vCombo = null;
@@ -3078,7 +3097,7 @@
           var val = item.kind === "jq" ? window.MagicPort.jqForDash2(item.value).value : item.value;
           val = val == null ? "" : String(val);
           if (!sVal) {
-            failed.push(sectionLabel + ": " + item.key + " (the " + typeLabel + "'s value box was not found — value not written)");
+            failed.push(sectionLabel + ": " + item.key + " (the " + typeLabel + "'s value box was not found, so the value was not written)");
           } else {
             d.setReactInput(sVal, val);
             // read back key AND value; one more write if either did not stick
@@ -3089,9 +3108,9 @@
               await sleep(200);
             }
             if (d.norm(sKey.value) !== d.norm(item.key))
-              failed.push(sectionLabel + ": " + item.key + " (key did not take — reads '" + sKey.value + "')");
+              failed.push(sectionLabel + ": " + item.key + " (key did not take, reads '" + sKey.value + "')");
             else if (sVal.value !== val)
-              failed.push(sectionLabel + ": " + item.key + " (value did not take — reads '" + d.norm(sVal.value).slice(0, 80) + "')");
+              failed.push(sectionLabel + ": " + item.key + " (value did not take, reads '" + d.norm(sVal.value).slice(0, 80) + "')");
           }
         }
         await sleep(150);
@@ -3114,6 +3133,7 @@
       return d.norm(want) === d.norm(got);
     }
     function setTextarea(ta, v) {
+      if (d.isAuthRedirect()) return;   // another bot is open: never written there
       try {
         var desc = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value");
         if (desc && desc.set) desc.set.call(ta, v); else ta.value = v;
@@ -3139,11 +3159,11 @@
       var text = p.ok ? JSON.stringify(p.v, null, 2) : raw;
       setTextarea(ta, text);
       await sleep(150);
-      if (d.norm(keyInput.value) !== d.norm(item.key)) { failed.push(label + " (JSON Row key did not take — reads '" + keyInput.value + "')"); return; }
+      if (d.norm(keyInput.value) !== d.norm(item.key)) { failed.push(label + " (JSON Row key did not take, reads '" + keyInput.value + "')"); return; }
       if (!jsonSame(raw, ta.value)) {
         setTextarea(ta, text); await sleep(200);
         if (!jsonSame(raw, ta.value))
-          failed.push(label + " (JSON value did not take — reads '" + d.norm(ta.value).slice(0, 80) + "')");
+          failed.push(label + " (JSON value did not take, reads '" + d.norm(ta.value).slice(0, 80) + "')");
       }
     }
 
@@ -3176,8 +3196,8 @@
     // its Save; for a failed attempt we look for a discard-type button, and when
     // there is none we cancel the dialog and stop (stuck drawer).
     var drawerStuck = false;
-    var STUCK_MSG = "the tool form could not be closed — reload the page and re-run";
-    var NAV_MSG = "the Tools tab could not be re-opened after closing the tool form — reload the page and re-run";
+    var STUCK_MSG = "the tool form could not be closed. Reload the page and re-run";
+    var NAV_MSG = "the Tools tab could not be re-opened after closing the tool form. Reload the page and re-run";
     var stuckWhy = STUCK_MSG;
     var curPhase = null;
     var DISCARD_RE = /^(discard( changes)?|leave( anyway| page| without saving)?|don'?t save|do not save|continue without saving)$/i;
@@ -3203,7 +3223,7 @@
           [].slice.call(dlg.querySelectorAll("button[aria-label='Close'],button[aria-label='close']")).filter(function (b) { return d.visible(b); })[0];
         if (c) d.pressSequence(c);
         await d.waitFor(function () { return !unsavedDialog(); }, 2000, 200);
-        toolNotes.push("Closing the tool form raised an unsaved-changes dialog with no " + (success ? "Save" : "discard") + " button — it was cancelled.");
+        toolNotes.push("Closing the tool form raised an unsaved-changes dialog with no " + (success ? "Save" : "discard") + " button, so it was cancelled.");
         return false;
       }
       d.pressSequence(btn);
@@ -3328,12 +3348,12 @@
       if (want.timeoutMs === null) return;
       var panel = await openSubTab("Settings");
       if (!panel) {
-        toolNotes.push("Tool '" + name + "': Settings tab not found — timeout not set; check it by hand.");
+        toolNotes.push("Tool '" + name + "': Settings tab not found, so the timeout was not set; check it by hand.");
         return;
       }
       await sleep(200);
       var blk = timeoutBlock(panel);
-      if (!blk) { toolNotes.push("Tool '" + name + "': no timeout control on this dashboard — timeout " + want.timeoutMs + " ms not migrated."); return; }
+      if (!blk) { toolNotes.push("Tool '" + name + "': no timeout control on this dashboard, so the timeout of " + want.timeoutMs + " ms was not migrated."); return; }
       var unit = timeoutUnit(blk);
       var shown = want.timeoutMs;
       if (unit !== "ms") {
@@ -3366,7 +3386,7 @@
       var getSw = function () { return listSwitch(name); };
       if (!getSw()) {
         await d.waitFor(function () { return !!getSw(); }, 3000, 250);
-        if (!getSw()) { if (!quiet) toolNotes.push("Tool '" + name + "': was disabled on the source, but its 'Enable API " + name + "' switch was not found — it is created enabled; turn it off by hand."); return false; }
+        if (!getSw()) { if (!quiet) toolNotes.push("Tool '" + name + "': was disabled on the source, but its 'Enable API " + name + "' switch was not found. It is created enabled: turn it off by hand."); return false; }
       }
       if (toolsMovedNow()) return false;   // L9: never flip a switch on another bot
       var okE = await setSwitch(getSw, false);
@@ -3388,7 +3408,7 @@
       (createdByPhase[phase] = createdByPhase[phase] || []).push(name);
       if (toolsRunCreated) pushOnce(toolsRunCreated[phase] = toolsRunCreated[phase] || [], name);
       // rows left to set by hand because their source isn't custom_args: a note only
-      (varNotes || []).forEach(function (x) { toolNotes.push(PHASE_TAB[phase] + ": " + name + " — " + x); });
+      (varNotes || []).forEach(function (x) { toolNotes.push(PHASE_TAB[phase] + ": " + name + ", " + x); });
       if (!rowIssues || !rowIssues.length) {
         created++;
         await applyListEnabled(name || "(unnamed)", toolSettingsWanted(src));
@@ -3398,8 +3418,8 @@
       var off = await applyListEnabled(name, { enabled: false }, true);
       var n = rowIssues.length;
       failed.push(PHASE_TAB[phase] + ": " + name + (off
-        ? " (created DISABLED — " + n + " row(s) need fixing: "
-        : " (created, but could NOT be switched off — turn it off by hand; " + n + " row(s) need fixing: ") +
+        ? " (created DISABLED, " + n + " row(s) need fixing: "
+        : " (created, but could NOT be switched off. Turn it off by hand; " + n + " row(s) need fixing: ") +
         rowIssues.join("; ") + ")");
     }
     // M8 rollback: switch OFF the tools a failed run created (byPhase: { phase:
@@ -3469,7 +3489,7 @@
     var toolAlready = false;   // new UI, per tool: its snake_cased name was already listed
     var toolEverSent = false;  // new UI, per tool: this run pressed "Add to Assistance" for it
     var toolToastOk = false;   // new UI, per tool: the dashboard confirmed it ("API added"); the list is read once per phase
-    var SUBMITTED_MSG = "submitted, but it did not appear in the tools list — check the Tools tab by hand (not re-submitted, to avoid a duplicate)";
+    var SUBMITTED_MSG = "submitted, but it did not appear in the tools list. Check the Tools tab by hand (not re-submitted, to avoid a duplicate)";
     // Error-looking text in the drawer; compared before/after the submit so a
     // static label (e.g. "Required") is never read as a refusal.
     function drawerErrorTexts() {
@@ -3583,7 +3603,7 @@
         var uNow = urlInput();
         if (uNow && d.norm(uNow.value) !== d.norm(parts.url)) {
           urlExpect = d.norm(uNow.value);
-          toolNotes.push("Tool '" + parts.name + "': its Path rows add {{name}} placeholders to the URL on this dashboard — the URL now reads '" + urlExpect + "'; check it by hand.");
+          toolNotes.push("Tool '" + parts.name + "': its Path rows add {{name}} placeholders to the URL on this dashboard. The URL now reads '" + urlExpect + "'; check it by hand.");
         }
       }
       await addRowKV("Body", parts.body);
@@ -3786,7 +3806,7 @@
         if (d.norm(mEl.textContent).toUpperCase() !== wantM) diffs.push("method: has " + d.norm(mEl.textContent).toUpperCase() + ", source " + wantM);
       }
       if (readable && !diffs.length)
-        toolNotes.push("Tool '" + parts.name + "' was already on the destination; only its method and host could be compared — check its full URL by hand.");
+        toolNotes.push("Tool '" + parts.name + "' was already on the destination; only its method and host could be compared. Check its full URL by hand.");
       return { same: readable ? !diffs.length : null, why: diffs.join("; ") };
     }
     function listedNames() {
@@ -3819,7 +3839,7 @@
       // the phase's list loads lazily the first time it is shown; until it has,
       // nothing is created (an unseen existing tool would be duplicated)
       if (NEW && !(await v2ListLoaded())) {
-        list.forEach(function (t) { failed.push(PHASE_TAB[phase] + ": " + toolLabel(t) + " (not created — the tools list didn't load; check Tools by hand)"); });
+        list.forEach(function (t) { failed.push(PHASE_TAB[phase] + ": " + toolLabel(t) + " (not created: the tools list didn't load; check Tools by hand)"); });
         continue;
       }
       if (phaseUnavailable()) {
@@ -3836,7 +3856,7 @@
         if (drawerStuck) {
           // A stuck tool form: opening another drawer on top of it could mix
           // two tools' rows. Skip everything left and say why.
-          failed.push(PHASE_TAB[phase] + ": " + toolLabel(list[ti]) + " (skipped — " + stuckWhy + ")");
+          failed.push(PHASE_TAB[phase] + ": " + toolLabel(list[ti]) + " (skipped: " + stuckWhy + ")");
           continue;
         }
         var parts = window.MagicPort.extractToolParts(list[ti]);
@@ -3864,7 +3884,7 @@
           // (the dropped body is not a broken row).
           if (/^(GET|DELETE)$/.test(d.norm(parts.method || "POST").toUpperCase()) && (parts.body || []).length) {
             parts.body.forEach(function (it) {
-              failed.push(PHASE_TAB[phase] + ": " + parts.name + " — Body: " + it.key + " (a " + d.norm(parts.method).toUpperCase() + " tool can't carry a body on this dashboard — not written)");
+              failed.push(PHASE_TAB[phase] + ": " + parts.name + ", Body: " + it.key + " (a " + d.norm(parts.method).toUpperCase() + " tool can't carry a body on this dashboard, so it was not written)");
             });
             parts.body = [];
           }
@@ -3872,14 +3892,14 @@
           // type") and never lists it as a Headers row: don't add a second one.
           parts.headers = (parts.headers || []).filter(function (it) {
             var auto = it.kind === "static" && /^content-type$/i.test(d.norm(it.key)) && /^application\/json$/i.test(d.norm(it.value));
-            if (auto) toolNotes.push("Tool '" + parts.name + "': its Content-Type: application/json header is set by the dashboard itself (Body → Content type) — not added as a Headers row.");
+            if (auto) toolNotes.push("Tool '" + parts.name + "': its Content-Type: application/json header is set by the dashboard itself (Body → Content type), so it was not added as a Headers row.");
             return !auto;
           });
         }
         // The same name twice in the source: only the first can exist here.
         if (handledNames.indexOf(parts.name) !== -1) {
-          toolNotes.push("The source has more than one " + PHASE_TAB[phase] + " tool named '" + parts.name + "' — only the first was migrated.");
-          failed.push(PHASE_TAB[phase] + ": " + parts.name + " (a second source tool with the same name" + (parts.url ? ", " + parts.url : "") + " — not created)");
+          toolNotes.push("The source has more than one " + PHASE_TAB[phase] + " tool named '" + parts.name + "'. Only the first was migrated.");
+          failed.push(PHASE_TAB[phase] + ": " + parts.name + " (a second source tool with the same name" + (parts.url ? ", " + parts.url : "") + ", not created)");
           continue;
         }
         handledNames.push(parts.name);
@@ -3887,11 +3907,11 @@
         if (listedBefore.indexOf(d.norm(parts.name)) !== -1) {
           var cmp = NEW ? await v2CompareExisting(parts) : compareExisting(parts);
           if (cmp.same === false) {
-            failed.push(PHASE_TAB[phase] + ": " + parts.name + " (already exists with a different setup — not changed; " + cmp.why + ")");
+            failed.push(PHASE_TAB[phase] + ": " + parts.name + " (already exists with a different setup, not changed; " + cmp.why + ")");
           } else {
             alreadyPresent++;
             if (cmp.same === null)
-              toolNotes.push("Tool '" + parts.name + "' was already on the destination and was left as is — its URL/method are not shown in the list, so check it matches the source by hand.");
+              toolNotes.push("Tool '" + parts.name + "' was already on the destination and was left as is. Its URL/method are not shown in the list, so check it matches the source by hand.");
           }
           continue;
         }
@@ -3904,17 +3924,17 @@
           // Listed without this run sending it (the list showed it late): an
           // existing tool — compare it, never count it as created.
           var cmpL = await v2CompareExisting(parts);
-          if (cmpL.same === false) failed.push(PHASE_TAB[phase] + ": " + parts.name + " (already exists with a different setup — not changed; " + cmpL.why + ")");
+          if (cmpL.same === false) failed.push(PHASE_TAB[phase] + ": " + parts.name + " (already exists with a different setup, not changed; " + cmpL.why + ")");
           else {
             alreadyPresent++;
-            if (cmpL.same === null) toolNotes.push("Tool '" + parts.name + "' was already on the destination and was left as is — its URL/method are not shown in the list, so check it matches the source by hand.");
+            if (cmpL.same === null) toolNotes.push("Tool '" + parts.name + "' was already on the destination and was left as is. Its URL/method are not shown in the list, so check it matches the source by hand.");
           }
           await sleep(200);
           continue;
         }
-        if (toolAlready) { alreadyPresent++; toolNotes.push("Tool '" + parts.name + "' was already on the destination and was left as is — check it matches the source by hand."); await sleep(200); continue; }
+        if (toolAlready) { alreadyPresent++; toolNotes.push("Tool '" + parts.name + "' was already on the destination and was left as is. Check it matches the source by hand."); await sleep(200); continue; }
         // a tool that was never created: its row problems are reported as before
-        var rowLines = toolRowIssues.concat(toolVarNotes).map(function (x) { return PHASE_TAB[phase] + ": " + parts.name + " — " + x; });
+        var rowLines = toolRowIssues.concat(toolVarNotes).map(function (x) { return PHASE_TAB[phase] + ": " + parts.name + ", " + x; });
         if (toolRefused) { failed.push(PHASE_TAB[phase] + ": " + parts.name + " (" + lastToolError + ")"); failed.push.apply(failed, rowLines); await sleep(200); continue; }
         if (NEW && toolToastOk && !drawerStuck && !toolExists(parts.name)) {
           // confirmed by the dashboard, not listed yet: read with the phase's list below (never re-sent).
@@ -3955,8 +3975,8 @@
             // was just slow to show it (e.g. a background tab). Created — say so.
             (createdByPhase[phase] = createdByPhase[phase] || []).push(pTool.name);
             created++;
-            toolNotes.push("Tool '" + pTool.name + "' was confirmed by the dashboard (\"API added\") but the tools list was slow to show it — check the Tools tab once.");
-            if ((pTool.rows || []).length) failed.push.apply(failed, pTool.rows.map(function (x) { return PHASE_TAB[phase] + ": " + pTool.name + " — " + x; }));
+            toolNotes.push("Tool '" + pTool.name + "' was confirmed by the dashboard (\"API added\") but the tools list was slow to show it. Check the Tools tab once.");
+            if ((pTool.rows || []).length) failed.push.apply(failed, pTool.rows.map(function (x) { return PHASE_TAB[phase] + ": " + pTool.name + ", " + x; }));
           } else failed.push(PHASE_TAB[phase] + ": " + pTool.name + " (" + SUBMITTED_MSG + ")");
         }
       }
@@ -4237,7 +4257,7 @@
         var offered = pickDropdown.lastOffered || [];
         var notOffered = offered.length && !offered.some(function (o) { return lc(o) === lc(want.model); });
         failed.push(label + " model → " + want.model + (notOffered
-          ? " (not offered by the dashboard for " + (want.provider || "this provider") + " — it offers: " + offered.join(", ") + "; left as '" + (dropdownValue(dropdownIn(getBox(), "Model")) || "empty") + "')"
+          ? " (not offered by the dashboard for " + (want.provider || "this provider") + "; it offers: " + offered.join(", ") + "; left as '" + (dropdownValue(dropdownIn(getBox(), "Model")) || "empty") + "')"
           : " (not set; shows '" + (dropdownValue(dropdownIn(getBox(), "Model")) || "empty") + "')"));
       }
     }
@@ -4266,7 +4286,7 @@
     // model compatible with them is stored, not a same-named default.
     await sleep(1200);
     var failed = [];
-    if (langsOk === false) failed.push("languages were not set first, so the LLM/STT lists may be for other languages — check the models by hand");
+    if (langsOk === false) failed.push("languages were not set first, so the LLM/STT lists may be for other languages. Check the models by hand");
     function llmBox() { return modelPairBox(LLM_HEAD, [STT_HEAD], 0); }
     function sttBox() { return modelPairBox(STT_HEAD, [LLM_HEAD], 1); }
     var llm = ls.llm ? { provider: ls.llm.provider, model: ls.llm.model } : null;
@@ -4390,7 +4410,7 @@
       if (hasVal(ba.ambient) && ba.enabled === false) {
         // background audio is OFF on the source: its ambient type is not in use
         // there, so the destination's choice is left as is.
-        notes.push("Call Config: background audio is off on the source — Ambient Noise type '" + ba.ambient + "' was not applied (left as is).");
+        notes.push("Call Config: background audio is off on the source, so Ambient Noise type '" + ba.ambient + "' was not applied (left as is).");
       } else if (hasVal(ba.ambient)) {
         var wantAmb = cap(ba.ambient);
         plan.push({ what: "Ambient Noise type → " + wantAmb,
@@ -4402,7 +4422,7 @@
       if (hasVal(ba.thinking) || typeof ba.enabled === "boolean") {
         var kbOn = ba.enabled !== false && hasVal(ba.thinking) && !/^(none|off|disabled)$/i.test(String(ba.thinking));
         if (hasVal(ba.thinking) && kbOn && lc(ba.thinking) !== "keyboard") {
-          notes.push("Call Config: thinking sound '" + ba.thinking + "' has no control here (only Keyboard Noise) — Keyboard Noise left as is.");
+          notes.push("Call Config: thinking sound '" + ba.thinking + "' has no control here (only Keyboard Noise), so Keyboard Noise was left as is.");
         } else {
           sw("keyboard", kbOn, "Keyboard Noise");
           if (kbOn && hasVal(ba.thinking_volume)) num(function () { return subBox("keyboard", "Select Frequency Level"); }, toLevel(ba.thinking_volume), "Keyboard Noise level");
@@ -4443,7 +4463,7 @@
         // the source differs from the default, never a failure
         missingNote: function () {
           return CC_NO_UI.enable_first_name_extractor(wantFn)
-            ? "Call Config: enable_first_name_extractor = " + JSON.stringify(wantFn) + " has no control on this dashboard — not migrated." : "";
+            ? "Call Config: enable_first_name_extractor = " + JSON.stringify(wantFn) + " has no control on this dashboard, so it was not migrated." : "";
         },
         apply: function () { return setSwitch(firstNameSwitch, wantFn); } });
     }
@@ -4465,14 +4485,14 @@
           var dv = destCfg[k];
           var same = JSON.stringify(dv === undefined ? null : dv) === JSON.stringify(v === undefined ? null : v) ||
             (!hasVal(dv) && !hasVal(v)) || ((dv === false || !hasVal(dv)) && (v === false || !hasVal(v)));
-          if (!same) notes.push("Call Config: " + k + " is " + JSON.stringify(v) + " on the source but " + JSON.stringify(dv) + " here — there is no control for it on this dashboard; not migrated.");
+          if (!same) notes.push("Call Config: " + k + " is " + JSON.stringify(v) + " on the source but " + JSON.stringify(dv) + " here. There is no control for it on this dashboard, so it was not migrated.");
           return;
         }
-        if (CC_NO_UI[k](v)) notes.push("Call Config: " + k + " = " + JSON.stringify(v) + " has no control on this dashboard — not migrated.");
+        if (CC_NO_UI[k](v)) notes.push("Call Config: " + k + " = " + JSON.stringify(v) + " has no control on this dashboard, so it was not migrated.");
         return;
       }
       if (v !== null && v !== undefined && v !== "" && v !== false && !(typeof v === "object" && !Object.keys(v).length))
-        notes.push("Call Config: " + k + " = " + JSON.stringify(v) + " has no known control on this dashboard — not migrated.");
+        notes.push("Call Config: " + k + " = " + JSON.stringify(v) + " has no known control on this dashboard, so it was not migrated.");
     });
 
     for (var i = 0; i < plan.length; i++) {
@@ -4581,11 +4601,11 @@
     }
     if (!cards.length) {
       failed.push(label + (cards.modelMissing
-        ? " (not offered — no " + (v.provider ? v.provider + " " : "") + "'" + v.name + "' card with model " + v.model + ")"
+        ? " (not offered: no " + (v.provider ? v.provider + " " : "") + "'" + v.name + "' card with model " + v.model + ")"
         : " (not offered for these languages)"));
       return;
     }
-    if (cards.length > 1) { failed.push(label + " (" + cards.length + " matching voice cards — not chosen)"); return; }
+    if (cards.length > 1) { failed.push(label + " (" + cards.length + " matching voice cards, none chosen)"); return; }
     var card = cards[0];
     if (selState(card) === true) return;
     for (var a = 0; a < 3; a++) {
@@ -4594,7 +4614,7 @@
       card = voiceCards(v)[0] || card;
       if (selState(card) === true) return;
     }
-    if (selState(card) === null) notes.push(label + ": chosen, but this screen exposes no selection state to read back — please confirm by eye.");
+    if (selState(card) === null) notes.push(label + ": chosen, but this screen exposes no selection state to read back. Please confirm by eye.");
     else failed.push(label + " (did not take)");
   }
   // Speed options are radios labelled with a number ("0.7" ... "1.0" ... "1.3").
@@ -4654,7 +4674,7 @@
   function v2Ui() { var d = dom(); try { return !!(d.v2IsNewUi && d.v2IsNewUi()); } catch (e) { return false; } }
   function v2SectionFail(section, title) {
     var w = dom().v2GotoSection.lastWhy;
-    return fail(section, "the '" + title + "' section could not be opened" + (w ? " — " + w : ""));
+    return fail(section, "the '" + title + "' section could not be opened" + (w ? ": " + w : ""));
   }
   // Press the page-wide Save and map the outcome (contract): saved/none -> ok;
   // failed/blocked -> a failed item "Save rejected: ..."; unconfirmed -> a
@@ -4666,7 +4686,7 @@
     var s = await saveV2(title, warnings);
     if (d.isAuthRedirect()) return "auth";
     if (s.state === "failed" || s.state === "blocked") failed.push(v2Reject(s.text || s.state));
-    else if (s.state === "unconfirmed" && d.v2SaveBar()) failed.push("The Save didn't finish — the " + title + " changes are still unsaved on the page");
+    else if (s.state === "unconfirmed" && d.v2SaveBar()) failed.push("The Save didn't finish. The " + title + " changes are still unsaved on the page");
     if (s.state === "saved" || s.state === "unconfirmed") {
       await v2WaitIdle(30000);
       // read back on the section's own page (the user may have clicked another)
@@ -4750,7 +4770,7 @@
         var tag = pr[0] + " → " + pr[1];
         if (failed.some(function (f) { return f.indexOf(tag) === 0; })) return;
         var got = curLang(pr[0]);
-        if (/\bloading\b/i.test(got || "")) { warnings.push("Couldn't confirm " + tag + " " + when + " — the list was still loading; check it by hand."); return; }
+        if (/\bloading\b/i.test(got || "")) { warnings.push("Couldn't confirm " + tag + " " + when + ": the list was still loading; check it by hand."); return; }
         if (!sameLang(got, pr[1])) failed.push(tag + " (reads " + (got || "empty") + " " + when + ")");
       });
     }
@@ -4833,22 +4853,22 @@
       await waitCards(changedLang ? 12000 : 10000);
       var m = match(v);
       if (!m.cards.length && !cards().length && !emptyState()) {
-        failed.push(voiceLabel + " (the voice list didn't load — not chosen; pick it by hand)");
+        failed.push(voiceLabel + " (the voice list didn't load, so none was chosen; pick it by hand)");
       } else if (!m.cards.length && voiceAlreadySet(v)) {
         // The bot already uses exactly this voice (its header names it): nothing to
         // change. The list may not offer the current voice as a card.
         voiceKept = true;
-        notes.push(voiceLabel + " — already set on this bot, left as is.");
+        notes.push(voiceLabel + ": already set on this bot, left as is.");
       } else if (!m.cards.length) {
         var why = " (not offered for these languages)";
         if (m.byProv && m.byProv.length && v.model)
-          why = " (not offered — no " + (v.provider ? v.provider + " " : "") + "'" + v.name + "' voice with model " + v.model +
+          why = " (not offered: no " + (v.provider ? v.provider + " " : "") + "'" + v.name + "' voice with model " + v.model +
             "; offered models: " + dedupe(m.byProv.map(function (c) { return parts(c).model; })).join(", ") + ")";
         else if (m.byName && m.byName.length && v.provider)
           why = " (not offered from " + v.provider + "; '" + v.name + "' is offered from " + dedupe(m.byName.map(function (c) { return parts(c).provider; })).join(", ") + ")";
         failed.push(voiceLabel + why);
       } else if (m.cards.length > 1) {
-        failed.push(voiceLabel + " (" + m.cards.length + " voices on this dashboard share this name, provider and model — not chosen; pick it by hand)");
+        failed.push(voiceLabel + " (" + m.cards.length + " voices on this dashboard share this name, provider and model, so none was chosen; pick it by hand)");
       } else {
         var card = m.cards[0], cid = card.getAttribute("data-value");
         var cardNow = function () { return cards().filter(function (c) { return c.getAttribute("data-value") === cid; })[0] || null; };
@@ -4887,9 +4907,9 @@
       if (!radios.length && voiceKept) {
         // The voice was left as it was (no card clicked), so its speed options
         // never opened. Normal speed (1) needs nothing; any other speed is said plainly.
-        if (!(wantN0 !== null && numEq(wantN0, 1))) failed.push(spLabel + " (the voice was already set, so its speed options didn't open — set the speed by hand)");
+        if (!(wantN0 !== null && numEq(wantN0, 1))) failed.push(spLabel + " (the voice was already set, so its speed options didn't open. Set the speed by hand)");
       }
-      else if (!radios.length) failed.push(spLabel + " (speed options not found" + (cards().some(checked) ? ")" : " — no voice is picked)"));
+      else if (!radios.length) failed.push(spLabel + " (speed options not found" + (cards().some(checked) ? ")" : ": no voice is picked)"));
       else {
         var texts = radios.map(function (r) { return d.norm(r.textContent); });
         var wantNum = typeof rawSpeed === "number" ? rawSpeed : v2NumText(rawSpeed);
@@ -4911,10 +4931,10 @@
             if (Math.round(Math.abs(cand[0].n - target) * 1000) <= 150) {
               hit = cand[0].t;
               notes.push("Voice speed: the source's '" + rawSpeed + "' isn't an option for this voice (it offers " + texts.join(", ") +
-                ") — set to '" + hit + "', the closest.");
+                "), so it was set to '" + hit + "', the closest.");
             }
           }
-          if (!hit) failed.push(spLabel + " (can't be represented for this voice — it offers " + texts.join(", ") + ")");
+          if (!hit) failed.push(spLabel + " (can't be represented for this voice; it offers " + texts.join(", ") + ")");
         }
         if (hit) {
           var radioFor = function () { return speedRadios().filter(function (r) { return d.norm(r.textContent) === hit; })[0] || null; };
@@ -4989,7 +5009,7 @@
     if (abandon) {
       // A provider would be stored without its model: save nothing here.
       var gone = await v2Discard();
-      failed.push(gone ? "Models: nothing was saved — this section's changes were discarded" : "Models: the changes could not be discarded — press Discard on the page before saving");
+      failed.push(gone ? "Models: nothing was saved. This section's changes were discarded" : "Models: the changes could not be discarded. Press Discard on the page before saving");
       return withWarnings({ section: "llmStt", ok: false, failedItems: dedupe(failed), notes: notes }, warnings);
     }
     var st = await v2Commit("Models", failed, warnings);
@@ -5065,7 +5085,7 @@
       var html = String(text).split(/\r?\n/).map(function (l) { return "<p>" + esc(l) + "</p>"; }).join("");
       var want = d.norm(text);
       for (var a = 0; a < 3; a++) {
-        var ce = getCe(); if (!ce) return false;
+        var ce = getCe(); if (!ce || d.isAuthRedirect()) return false;
         try {
           ce.focus();
           var sel = window.getSelection(), rg = document.createRange();
@@ -5118,7 +5138,7 @@
       }
       // Keyboard Noise on <=> thinking = "keyboard" (the only thinking sound here)
       if (hasVal(ba.thinking) && !/^(none|off|disabled|keyboard)$/i.test(String(ba.thinking))) {
-        notes.push("Call settings: thinking sound '" + ba.thinking + "' has no control here (only Keyboard Noise) — Keyboard Noise left as is.");
+        notes.push("Call settings: thinking sound '" + ba.thinking + "' has no control here (only Keyboard Noise), so Keyboard Noise was left as is.");
       } else {
         var kbOn = hasVal(ba.thinking) && lc(ba.thinking) === "keyboard";
         swStep("keyboard", kbOn, "Keyboard Noise");
@@ -5139,7 +5159,7 @@
       var vmText = hasVal(cfg.voicemail_text) ? String(cfg.voicemail_text) : "";
       if (vmOn && typeof cfg.leave_voicemail === "boolean") {
         if (cfg.leave_voicemail && !vmText.trim())
-          failed.push("Leave voicemail → on (the source has no voicemail message, which this dashboard requires — left as is)");
+          failed.push("Leave voicemail → on (the source has no voicemail message, which this dashboard requires, so it was left as is)");
         else {
           plan.push({ what: "Leave voicemail → " + (cfg.leave_voicemail ? "on" : "off"), dep: true,
             found: function () { return !!leaveSw(); },
@@ -5157,7 +5177,7 @@
           }
         }
       } else if (!vmOn && (cfg.leave_voicemail === true || vmText.trim())) {
-        notes.push("Call settings: the voicemail message / Leave voicemail are not applied — voicemail detection is off on the source.");
+        notes.push("Call settings: the voicemail message / Leave voicemail are not applied: voicemail detection is off on the source.");
       }
     }
     var fullCfg = ["false_interruption_timeout_sec", "endpointing_min_delay_sec", "endpointing_max_delay_sec", "user_silence_timeout_sec"]
@@ -5178,7 +5198,7 @@
     });
     if (typeof cfg.graceful_wrapup_enabled === "boolean") {
       var wuOn = cfg.graceful_wrapup_enabled, wuMsg = hasVal(cfg.graceful_wrapup_message) ? String(cfg.graceful_wrapup_message) : "";
-      if (wuOn && !wuMsg.trim()) failed.push("Graceful Wrapup → on (the source has no wrapup message, which this dashboard requires — left as is)");
+      if (wuOn && !wuMsg.trim()) failed.push("Graceful Wrapup → on (the source has no wrapup message, which this dashboard requires, so it was left as is)");
       else {
         swStep("wrapup", wuOn, "Graceful Wrapup");
         if (wuOn) {
@@ -5197,7 +5217,7 @@
         same: function () { return switchOn(rowSwitch("firstName")) === wantFn; },
         missingNote: function () {
           return CC_NO_UI.enable_first_name_extractor(wantFn)
-            ? "Call settings: enable_first_name_extractor = " + JSON.stringify(wantFn) + " has no control on this dashboard — not migrated." : "";
+            ? "Call settings: enable_first_name_extractor = " + JSON.stringify(wantFn) + " has no control on this dashboard, so it was not migrated." : "";
         },
         apply: function () { return setSwitch(function () { return rowSwitch("firstName"); }, wantFn); } });
     }
@@ -5207,7 +5227,7 @@
       if (handled.indexOf(k) !== -1) return;
       var v = cfg[k];
       if (v !== null && v !== undefined && v !== "" && v !== false && !(typeof v === "object" && !Object.keys(v).length))
-        notes.push("Call settings: " + k + " = " + JSON.stringify(v) + " has no known control on this dashboard — not migrated.");
+        notes.push("Call settings: " + k + " = " + JSON.stringify(v) + " has no known control on this dashboard, so it was not migrated.");
     });
 
     for (var i = 0; i < plan.length; i++) {
@@ -5274,6 +5294,23 @@
       });
       md = Object.assign({}, md, { tools: keptTools });
     }
+    // Post-call analysis: its Prompt and its Keys are ticked separately. The
+    // half left out is taken off a copy of the data, so nothing of it is
+    // written, cleared, read back or counted — on both layouts, and when the
+    // step is run again (held / retried). Its model goes with the Prompt
+    // (deleted, not null: null means "the source uses the default" and is noted).
+    var anOff = (ctx.skipParts && typeof ctx.skipParts === "object" && ctx.skipParts.analysis) || {};
+    var anSkipped = [], anKeysOff = false, anAllOff = false;
+    if (md.analysis && (anOff.prompt === true || anOff.keys === true)) {
+      var an1 = Object.assign({}, md.analysis);
+      var anHasP = !window.MagicPort.blankPrompt(an1.prompt) || !!an1.model, anHasK = !!(an1.keys || []).length;
+      if (anOff.prompt === true) { if (anHasP) anSkipped.push(window.MagicPort.blankPrompt(an1.prompt) ? "analysis:model" : "analysis:prompt"); an1.prompt = ""; delete an1.model; }
+      if (anOff.keys === true) { if (anHasK) anSkipped.push("analysis:keys"); an1.keys = []; anKeysOff = true; }
+      // nothing left of it: the whole step is left out
+      anAllOff = (anOff.prompt === true || !anHasP) && (anOff.keys === true || !anHasK);
+      if (anAllOff) anSkipped = [];
+      md = Object.assign({}, md, { analysis: an1 });
+    }
     var ls = md.llmStt;
     var hasLlmStt = !!(ls && ((ls.llm && (ls.llm.provider || ls.llm.model)) || (ls.stt && (ls.stt.provider || ls.stt.model))));
     var hasCallConfig = !!(md.callConfig && typeof md.callConfig === "object" && Object.keys(md.callConfig).length);
@@ -5291,12 +5328,18 @@
       return dash2LlmStt(md.llmStt, lvR ? lvR.ok !== false : undefined);
     }));
     if (hasCallConfig) steps.push(named("callConfig", function () { return dash2CallConfig(md.callConfig, ctx); }));
-    steps.push(named("analysis", function () { return dash2Analysis(md.analysis || { prompt: "", keys: [] }, ctx); }));
+    steps.push(named("analysis", async function () {
+      var ra = await dash2Analysis(md.analysis || { prompt: "", keys: [] }, ctx);
+      // Keys left out: no key count, and the bot's own keys are not "leftovers".
+      if (anKeysOff && ra) { ra.count = null; ra.created = null; ra.leftovers = []; }
+      return ra;
+    }));
     steps.push(named("events", function () { return dash2Events(md.events, md.eventsExact === true, ctx); }));
     // "What to migrate" (v5.2.0): sections the user left unticked are not run
     // at all — nothing written, nothing cleared — and are listed as skipped.
     var SKIPPABLE = { variables: 1, tools: 1, prompt: 1, languageVoice: 1, llmStt: 1, callConfig: 1, analysis: 1, events: 1 };
     var skip = (ctx.skip && typeof ctx.skip === "object") ? ctx.skip : {};
+    if (anAllOff) skip = Object.assign({}, skip, { analysis: true });
     var skipped = [];
     steps = steps.filter(function (s) {
       if (SKIPPABLE[s.sectionName] && skip[s.sectionName] === true) { skipped.push(s.sectionName); return false; }
@@ -5314,6 +5357,7 @@
     if (skipped.length) notes = notes.filter(function (n) {
       return !skipped.some(function (k) { return NOTE_OF[k] && NOTE_OF[k].test(String(n)); });
     });
+    if (anKeysOff) notes = notes.filter(function (n) { return !NOTE_OF.analysis.test(String(n)); });
     // Every result: { section, ok, failedItems[] } (a hook or a thrown step may
     // return less).
     function normalize(r, name) {
@@ -5429,8 +5473,8 @@
         // changed, so the steps after it save only their own changes.
         var gone = await v2Discard();
         var line = gone
-          ? "Not saved — the dashboard refused these " + v2Label(tabLabelOf(r.section)) + " changes, so they were discarded"
-          : "Not saved — the " + v2Label(tabLabelOf(r.section)) + " changes are still on the page and could not be discarded; press Discard before saving anything else";
+          ? "Not saved: the dashboard refused these " + v2Label(tabLabelOf(r.section)) + " changes, so they were discarded"
+          : "Not saved: the " + v2Label(tabLabelOf(r.section)) + " changes are still on the page and could not be discarded; press Discard before saving anything else";
         r.ok = false;
         if (r.failedItems.indexOf(line) === -1) r.failedItems.push(line);
         if (!r.reason) r.reason = line;
@@ -5474,14 +5518,14 @@
       if (gr.state === "disabled") return true;          // nothing left to commit
       if (gr.state === "ok") { globalCommits++; return true; }
       if (gr.state === "fail") {
-        var line = tabName + " — Save rejected: " + (gr.text || "the dashboard refused the save");
+        var line = tabName + ": Save rejected: " + (gr.text || "the dashboard refused the save");
         // Tools and webhooks are stored as they are added: a refused overall
         // Save there is about other pending changes, not this section's.
         if (r.section === "tools" || r.section === "events") { commitRejected.push(line); return true; }
         r.ok = false;
         if (r.failedItems.indexOf(line) === -1) r.failedItems.push(line);
         if (!r.reason) r.reason = line;
-      } else withWarnings(r, ["The dashboard didn't confirm the save — check " + tabName + " by hand"]);
+      } else withWarnings(r, ["The dashboard didn't confirm the save. Check " + tabName + " by hand"]);
       return true;
     }
     for (var i = 0; i < steps.length; i++) {
@@ -5517,7 +5561,7 @@
           promptIdx = i + 1;
           var nextName = steps[i + 2] ? v2Label(tabLabelOf(steps[i + 2].sectionName)) : "the other sections";
           notes.push("The main prompt was empty on this bot, so the prompt was written before " + nextName +
-            " — this dashboard saves nothing else until the prompt is there.");
+            ": this dashboard saves nothing else until the prompt is there.");
           // Tools can't come first: their Variable rows list only SAVED variables
           // (checked live on QA 2026-11-27), and these are saved with the prompt.
           // So the prompt's API chips ({{send_payment_link}}) are written before
@@ -5525,7 +5569,7 @@
           // banner until Tools adds them. Create there makes a custom VARIABLE.
           var apiTools = md.tools || {};
           if (["pre_call", "on_call"].some(function (ph) { return Array.isArray(apiTools[ph]) && apiTools[ph].length; }))
-            notes.push("Pre-call / on-call API chips in the prompt may show red with a “variable isn't defined — Create” banner until the Tools step adds those APIs. Don't click Create for an API name — it makes a custom variable instead.");
+            notes.push("Pre-call / on-call API chips in the prompt may show red with a “variable isn't defined” banner and a Create button until the Tools step adds those APIs. Don't click Create for an API name: it makes a custom variable instead.");
         }
         if (i === promptIdx && held.length) {
           // The prompt's Save carried the held steps' changes: read them back,
@@ -5538,11 +5582,11 @@
             var hj = heldNow[h], hr = results[hj];
             if (!hr) continue;
             if (promptOk) {
-              var hr2 = await v2Reread(hj, hr, "Saved together with the prompt — this dashboard can't save anything while the main prompt is empty.");
+              var hr2 = await v2Reread(hj, hr, "Saved together with the prompt: this dashboard can't save anything while the main prompt is empty.");
               results[hj] = hr2;
               if (dom().v2SaveBar()) await v2CommitAfter(hr2, v2SaveLog.length);
             } else {
-              var hl = "Not saved — this dashboard can't save anything while the main prompt is empty, and the prompt couldn't be saved";
+              var hl = "Not saved: this dashboard can't save anything while the main prompt is empty, and the prompt couldn't be saved";
               hr.ok = false;
               if (hr.failedItems.indexOf(hl) === -1) hr.failedItems.push(hl);
               if (!hr.reason) hr.reason = hl;
@@ -5573,7 +5617,7 @@
       // a global Save must not navigate us off the editor; if it bounced to login, stop
       if (dom().isAuthRedirect()) { results.push(authStop("commit")); stopped = true; break; }
     }
-    if (v2Swapped) v2RunWarnings.push("The dashboard switched between its old and new layout during the import — check every section by hand.");
+    if (v2Swapped) v2RunWarnings.push("The dashboard switched between its old and new layout during the import. Check every section by hand.");
 
     // Second chance for sections that never got going because their tab could not
     // be opened (e.g. the dashboard was still busy after the previous save). Run
@@ -5631,7 +5675,7 @@
       if (!r || r.ok || r.failedItems.length || r.reason) return;
       if (Array.isArray(r.missing) && r.missing.length) r.reason = "not on the dashboard after the save: " + r.missing.join(", ");
       else if (r.warnings && r.warnings.length) r.reason = r.warnings[0];
-      else r.reason = "this section didn't finish — check it by hand";
+      else r.reason = "this section didn't finish. Check it by hand";
     });
 
     // Every section's notes, warnings (contract 2) and leftovers (contract 3)
@@ -5683,9 +5727,9 @@
         }
       }
       var rbLead = "The prompt was not saved, so the tools this run added were rolled back by switching them OFF (nothing was deleted)";
-      if (rb.off.length) notes.push(rbLead + " — switched off: " + rb.off.join(", ") + ".");
+      if (rb.off.length) notes.push(rbLead + ". Switched off: " + rb.off.join(", ") + ".");
       if (rb.notOff.length) {
-        var rbLine = "Tools this run added that could NOT be switched off — turn them off by hand: " + rb.notOff.join(", ") + ".";
+        var rbLine = "Tools this run added that could NOT be switched off. Turn them off by hand: " + rb.notOff.join(", ") + ".";
         notes.push(rbLine);
         if (warnings.indexOf(rbLine) === -1) warnings.push(rbLine);
       }
@@ -5695,10 +5739,10 @@
     var allOk = results.every(function (r) { return r.ok; });
     var made = ledgerLines();
     if ((stopped || !allOk) && made.length)
-      notes.push("Created by this run — remove by hand to roll back: " + made.join("; ") + ".");
+      notes.push("Created by this run. Remove by hand to roll back: " + made.join("; ") + ".");
 
-    if (stepTimes.length) notes.push("Time taken: " + Math.round((Date.now() - runT0) / 1000) + " s in all — " + stepTimes.join(", ") + ".");
-    return { ok: allOk, results: results, notes: notes, warnings: warnings, leftovers: leftovers, created: ledger, skipped: skipped.indexOf("tools") !== -1 ? skipped : skipped.concat(phSkipped) };
+    if (stepTimes.length) notes.push("Time taken: " + Math.round((Date.now() - runT0) / 1000) + " s in all: " + stepTimes.join(", ") + ".");
+    return { ok: allOk, results: results, notes: notes, warnings: warnings, leftovers: leftovers, created: ledger, skipped: skipped.concat(skipped.indexOf("tools") !== -1 ? [] : phSkipped, skipped.indexOf("analysis") !== -1 ? [] : anSkipped) };
   }
 
   window.MagicPortImport = {

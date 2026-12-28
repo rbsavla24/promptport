@@ -324,6 +324,84 @@
     }
     return lines.join("\n");
   }
+  // Escapes Turndown adds that change nothing in Markdown are only stray "\"
+  // signs in an exported file: "## 1\. Title" and "| 1\. x" (no list can start
+  // there), a "]" with no "[" open before it, a "[" that nothing closes, and a
+  // "*" with a space on both sides after a word. Escapes that keep the text as
+  // typed ("\*\*.\*\*", "1\." at a line start) stay.
+  function dropIdleEscapes(md) {
+    var lines = String(md).split("\n"), fence = null;
+    for (var i = 0; i < lines.length; i++) {
+      var L = lines[i], fm = /^\s*(`{3,}|~{3,})/.exec(L);
+      if (fence) { if (fm && fm[1].charAt(0) === fence.charAt(0) && fm[1].length >= fence.length) fence = null; continue; }
+      if (fm) { fence = fm[1]; continue; }
+      if (L.indexOf("\\") === -1) continue;
+      L = L.replace(/^(#{1,6} +\d+)\\\.(?= )/, "$1.");
+      if (/^\s*\|/.test(L)) L = L.replace(/(\| *\d+)\\\.(?= )/g, "$1.");
+      if (L.indexOf("`") === -1) {
+        L = L.replace(/([A-Za-z0-9\u0900-\u0DFF]) \\\*(?= )/g, "$1 *");
+        var out = "", depth = 0, kept = false;
+        for (var k = 0; k < L.length; k++) {
+          var c = L.charAt(k), n = L.charAt(k + 1);
+          if (c === "\\" && n) {
+            if (n === "]" && depth === 0 && !kept && !/[(\[:\\]/.test(L.charAt(k + 2))) { out += "]"; k++; continue; }
+            if (n === "[") {
+              if (L.indexOf("]", k) === -1 && !/\S/.test(lines[i + 1] || "")) { out += "["; k++; continue; }
+              kept = true;
+            }
+            out += c + n; k++; continue;
+          }
+          if (c === "[") depth++;
+          else if (c === "]" && depth) depth--;
+          out += c;
+        }
+        L = out;
+      }
+      lines[i] = L;
+    }
+    return lines.join("\n");
+  }
+  // An exported file must read like the bot itself: no "\" the user did not type.
+  // Each escape left is dropped when the paragraph / list / table around it
+  // still renders the same without it (checked with the importer's own parser).
+  // A typed "**" is always written as typed: "**.**", never "\*\*.\*\*".
+  function dropHarmlessEscapes(md) {
+    var P = typeof window !== "undefined" && window.marked && window.marked.parse ? window.marked : null;
+    var lines = String(md).split("\n"), out = [], block = [], fence = null, budget = 400;
+    function render(t) {
+      var ls = t.split("\n"), ind = Infinity;
+      ls.forEach(function (l) { ind = Math.min(ind, /^ */.exec(l)[0].length); });
+      return P.parse(ls.map(function (l) { return l.slice(ind); }).join("\n"), { gfm: true, breaks: true });
+    }
+    function clean(t) {
+      if (t.indexOf("\\") === -1) return t;
+      t = t.split(/(`+[^`]*`+)/).map(function (part, k) {
+        return k % 2 ? part : part.replace(/(^|[^\\])\\\*\\\*(?!\\?\*)/g, "$1**");
+      }).join("");
+      if (P) {
+        try {
+          var ref = render(t), at = 0;
+          while ((at = t.indexOf("\\", at)) !== -1) {
+            if (!/[!-\/:-@\[-`{-~]/.test(t.charAt(at + 1)) || t.charAt(at + 1) === "\\") { at += 2; continue; }
+            if (--budget < 0) break;
+            var tryT = t.slice(0, at) + t.slice(at + 1);
+            if (render(tryT) === ref) { t = tryT; at += 1; } else at += 2;
+          }
+        } catch (e) { /* keep the escapes */ }
+      }
+      return t;
+    }
+    function flush() { if (block.length) out.push(clean(block.join("\n"))); block = []; }
+    lines.forEach(function (L) {
+      var fm = /^\s*(`{3,}|~{3,})/.exec(L);
+      if (fence) { out.push(L); if (fm && fm[1].charAt(0) === fence.charAt(0) && fm[1].length >= fence.length) fence = null; return; }
+      if (fm) { flush(); fence = fm[1]; out.push(L); return; }
+      if (!/\S/.test(L)) { flush(); out.push(L); return; }
+      block.push(L);
+    });
+    flush();
+    return out.join("\n");
+  }
   // Turndown escapes every "[" and "]", so "[END_CALL]" exported as
   // "\[END\_CALL\]". A bracketed run of text is only markdown when it is
   // followed by "(" or "[" (a link), is "[x]:" at the start of a line (a link
@@ -520,6 +598,8 @@
                  .replace(/^[ \t]+$/gm, "");
           md = unescapeTokenUnderscores(md);
           md = unescapeSplitBrackets(md);
+          md = dropIdleEscapes(md);
+          md = dropHarmlessEscapes(md);
           return md.trim();
         } catch (e) { /* fall through */ }
       }

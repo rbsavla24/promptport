@@ -178,7 +178,7 @@
 
     var eocd = n >= 22 ? findEocd(dv, n) : -1;
     if (eocd === -1) throw new Error("Not a valid .zip file (no end-of-central-directory record).");
-    if (eocd === -3) throw new Error("This zip is empty — it holds no files. Choose the zip the exporter produced.");
+    if (eocd === -3) throw new Error("This zip is empty: it holds no files. Choose the zip the exporter produced.");
     if (eocd === -4) throw zip64Error();
     if (eocd === -2) throw new Error("The zip looks damaged (its file list points outside the file). Re-export or re-zip it and try again.");
 
@@ -193,14 +193,14 @@
     // A damaged / too-large entry is skipped; too many of them end the read.
     var bad = function (name, why) {
       skipped.push({ name: name, why: why });
-      if (++badCount >= MAX_BAD) throw new Error("The zip looks damaged — too many of its files couldn't be read. Re-export or re-zip it and try again.");
+      if (++badCount >= MAX_BAD) throw new Error("The zip looks damaged: too many of its files couldn't be read. Re-export or re-zip it and try again.");
     };
     var p = cdOffset;
     var nameDec = new TextDecoder("utf-8");   // names with flag bit 11 (UTF-8) set
 
     for (var e = 0; e < count; e++) {
       if (p + 46 > eocd || u32(dv, p) !== 0x02014b50) break; // central dir header
-      if (++parsed > MAX_ENTRIES) throw new Error("This zip holds too many files (over " + MAX_ENTRIES + ") — it isn't a PromptPort export.");
+      if (++parsed > MAX_ENTRIES) throw new Error("This zip holds too many files (over " + MAX_ENTRIES + "). It isn't a PromptPort export.");
       var flag = u16(dv, p + 8);
       var method = u16(dv, p + 10);
       var crcWant = u32(dv, p + 16);
@@ -277,11 +277,11 @@
       var all = function (w) { return real.every(function (s) { return s.why === w; }); };
       throw new Error(all("unsupported compression")
         ? "This zip uses a compression method the plugin can't read. Re-zip it with standard (Deflate) compression."
-        : all("encrypted") ? "This zip is password-protected/encrypted — unzip it first, then import the plain files."
+        : all("encrypted") ? "This zip is password-protected/encrypted. Unzip it first, then import the plain files."
         : all("too large") ? "The files in this zip are too large to import (over 20 MB each)."
         : all("name too long") ? "The file names in this zip are too long to import (over " + MAX_NAME + " bytes)."
-        : all("not a text file") ? "The files in this zip aren't text files — choose a PromptPort export or a zip of Markdown (.md) files."
-        : "The zip looks damaged — its files couldn't be read. Re-export or re-zip it and try again.");
+        : all("not a text file") ? "The files in this zip aren't text files. Choose a PromptPort export or a zip of Markdown (.md) files."
+        : "The zip looks damaged: its files couldn't be read. Re-export or re-zip it and try again.");
     }
     out.skipped = skipped;
     return out;
