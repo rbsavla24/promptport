@@ -16,7 +16,7 @@ Back up a bot in one click. Move a prompt between assistants or between platform
 </div>
 
 <p align="center">
-  <img src="docs/promptport-hero.png" alt="The PromptPort v4 panel: export in one click (including the Magic Port full-bot export), review every change before import, undo anytime, find &amp; replace across the whole bot, and Magic Port migration with a consent check" width="100%">
+  <img src="docs/promptport-hero.png" alt="PromptPort 7: export in one click, review every change before import, undo anytime, find &amp; replace across the whole bot, and Magic Port to move a whole bot" width="100%">
 </p>
 
 ---
