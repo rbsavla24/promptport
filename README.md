@@ -6,7 +6,7 @@
 
 Back up a bot in one click. Move a prompt between assistants or between platforms. Review every change before it touches the page.
 
-![Version](https://img.shields.io/badge/version-7.1.10-1a1a1a)
+![Version](https://img.shields.io/badge/version-7.7.8-1a1a1a)
 ![Chrome](https://img.shields.io/badge/Chrome-Manifest%20V3-1a1a1a)
 ![Privacy](https://img.shields.io/badge/data-never%20leaves%20your%20browser-1a1a1a)
 ![License](https://img.shields.io/badge/license-MIT-1a1a1a)
@@ -23,7 +23,11 @@ Back up a bot in one click. Move a prompt between assistants or between platform
 
 ## What's new in v7
 
-- **New look (7.0):** a small dock with Export, Import and Find at the middle of the right edge replaces the round button and the tabs. Drag it up or down; it stays where you put it. A click outside closes the window, and a review in progress is kept.
+- **Export many bots at once (7.5, 7.6):** on the bot list of either dashboard, click **Export** in the dock, click the bots you want (or Select all), then Confirm. Each bot is saved as its own Magic Port ZIP, with a report at the end. The bots are only read.
+- **Create voicebot templates (7.2–7.7.8):** on the supported client panel, drop one or more Magic Port ZIPs on the dock. Each one is filled into "Create Voicebot Template" and saved. It starts from any page of the panel.
+- **Dock on any border (7.7):** drag it to the left, top, bottom or right one. The window and messages open from its side.
+- **Toolbar menu (7.4):** the tools are grouped under Prompts and Client Panel, each with its own switch.
+- **New look (7.0):** a small dock with Export, Import and Find replaces the round button and the tabs. It starts at the middle of the right edge and stays where you put it. A click outside closes the window, and a review in progress is kept.
 - **End Call on the 2-field dashboard (7.1.9, 7.1.10):** a typed `[END_CALL]` or `[END]`, also with a note after it such as `[END — no query check]`, is pasted as `[END CALL]`, the form that ends the call there. The 5-field dashboard keeps the text as typed.
 - **Cleaner exports (7.1.7, 7.1.8):** exported files show the text as typed on the bot, without needless `\` signs.
 - **Two versions at once (7.1):** only the latest one is used on a page.
@@ -76,7 +80,7 @@ Prompt teams end up copy-pasting between tabs, losing formatting, breaking varia
 | **5-field dashboard** | Assistant pages of the supported 5-field dashboard | 5 sections: First Message, Objective, Response Guidelines, Conversation Script, FAQs |
 | **2-field dashboard** | Voice-agent pages of the supported 2-field dashboard (production and QA) — both the original tabbed layout and the redesigned sidebar layout, detected automatically | 2 prompt fields: First Message, Main Prompt. With Magic Port also: custom variables, language & voice, models, call settings, custom analysis, pre-call and on-call tools and event subscriptions |
 
-Since v5, two optional tools also run on two more sites: **Post Call Analysis** keys export / import on the supported voice-bot template pages, and **Call recording** download on the supported calls pages. The extension only activates on the sites listed in `manifest.json`. It has no access to any other page.
+Since v5, two optional tools also run on two more sites: **Post Call Analysis** keys export / import on the supported voice-bot template pages, and **Call recording** download on the supported calls pages. Since v7.2, **Create Voicebot Template** runs on the supported client panel (production and QA). The extension only activates on the sites listed in `manifest.json`. It has no access to any other page.
 
 ---
 
@@ -158,6 +162,17 @@ flowchart LR
     Z -- Magic Port import --> V[Destination bot · 2-field dashboard<br/>configured to match]
 ```
 
+### Export many bots from the list
+- On the bot list, the dock shows **Export** only. Click it, then click the bots you want; search and Select all work too.
+- After **Confirm** you see just the chosen bots. Each one is opened, exported as its own Magic Port ZIP and closed again. You can stop at any time.
+- A bot that can't be read is named in the report and the rest go on. On the 5-field dashboard, multi-node bots are skipped, and for a bot with several versions the one the dashboard opens is saved; the report says when another version takes calls.
+
+### Create voicebot templates on the client panel
+- Drop several Magic Port ZIPs, check the list, and press **Create**. The templates page opens by itself if another page is open.
+- Filled for you: Template Name, Client Template ID, Language, Category, Type, Tags (from the bot's name, such as `PREDUE`, `POSTDUE`, `PDM`, `PDD` or `BUCKET 1`) and Context (the bot's variables). Everything goes in as plain text, without extra spaces or invisible characters.
+- A missing tag is added to the panel. If the name is taken, the template is saved as `1_<name>`.
+- **It presses Save for you**, one template at a time, and refreshes the page after each. Check that the right client is open first: the plugin can't tell.
+
 ### Find & replace across the whole bot
 - Search every section at once, with live yellow highlights on the page and a match counter.
 - **Match case** and **Whole word** — whole-word matching understands Hindi and other Indian scripts, so `जी` won't match inside another word.
@@ -167,7 +182,7 @@ flowchart LR
 ### Private by design
 - Runs entirely in your browser. **No servers, no analytics, no tracking.** Your prompts are never sent anywhere.
 - Only activates on the supported sites.
-- The prompt import never clicks Save for you — you review it and save it yourself. There are two exceptions. **Magic Port** has to commit each section as it goes, so it saves on your behalf, behind a consent checkbox. **Post-call analysis keys import** presses Save once at the end on the 5-field and 2-field dashboards (not on the template pages).
+- The prompt import never clicks Save for you — you review it and save it yourself. There are three exceptions. **Magic Port** has to commit each section as it goes, so it saves on your behalf, behind a consent checkbox. **Post-call analysis keys import** presses Save once at the end on the 5-field and 2-field dashboards (not on the template pages). **Create Voicebot Template** saves each template after you press Create.
 
 ---
 
@@ -175,14 +190,14 @@ flowchart LR
 
 PromptPort is a standard Chrome (Manifest V3) extension. It should also load in other Chromium browsers such as Edge and Brave (tested on Chrome).
 
-1. Download `PromptPort-v7.1.10.zip` from [**Releases**](../../releases/latest) and unzip it into a folder you'll keep.
+1. Download `PromptPort-v7.7.8.zip` from [**Releases**](../../releases/latest) and unzip it into a folder you'll keep.
    *(Or clone this repository and use the `extension` folder.)*
 2. Open `chrome://extensions` and switch on **Developer mode** (top right).
 3. Click **Load unpacked** and select the unzipped folder (the one containing `manifest.json`).
 4. Click the PromptPort icon in the Chrome toolbar and turn on the main switch and the tools you want. **Everything is OFF after a first install**; a new version keeps the choices of the one before.
-5. Open an assistant on the 5-field dashboard, or a voice agent on the 2-field dashboard. The PromptPort dock appears at the middle of the right edge.
+5. Open an assistant on the 5-field dashboard, or a voice agent on the 2-field dashboard. The PromptPort dock appears at the middle of the right edge; drag it to any border.
 
-> **Already have an older PromptPort installed?** This version is listed as *PromptPort 7.1.10*. When two versions are switched on, only the latest is used on a page. Removing the older one is still the cleanest.
+> **Already have an older PromptPort installed?** This version is listed as *PromptPort 7.7.8*. When two versions are switched on, only the latest is used on a page. Removing the older one is still the cleanest.
 
 > **Work laptop with managed extensions?** Ask your IT admin to allow the extension. The [permissions](#permissions) section below is written for them.
 
@@ -192,7 +207,7 @@ PromptPort is a standard Chrome (Manifest V3) extension. It should also load in 
 
 ### Export
 1. Open the assistant (5-field dashboard) or the agent's **Prompt** tab (2-field dashboard).
-2. Click **Export** in the PromptPort dock on the right edge.
+2. Click **Export** in the PromptPort dock.
 3. Choose **Download 5 Buckets** or **Download 2 Buckets**.
 
 > On a 2-field dashboard, **Download 5 Buckets** switches on once Main Prompt is organised under `# Objective`, `# Response Guidelines`, `# Conversation Flow` and `# FAQs`. The panel shows which headings it found and which are missing.
@@ -269,7 +284,7 @@ Writing files by hand? A line break you type stays a line break, and `@{{variabl
 | Permission | Why it's needed |
 | --- | --- |
 | `clipboardWrite` | Copies each section exactly as the site's editor formats it (variables, tables, lists). |
-| `storage` | Keeps the toolbar ON/OFF switches on this computer only (`chrome.storage.local`). Nothing is synced or sent anywhere. |
+| `storage` | Keeps the toolbar ON/OFF switches and the dock's place on this computer only (`chrome.storage.local`). Nothing is synced or sent anywhere. |
 | Host access to the supported dashboards (listed in `manifest.json`) | The only sites the extension runs on. A QA host is included so a migration can be rehearsed before touching production. |
 
 On the 5-field dashboard, a small page script notices the assistant data the dashboard already loads, which helps name your ZIP files. It only ever repeats read-only requests, never a save. On the 2-field dashboard it also reads the open call's record from the page when you press Download on Client analysis, and on both dashboards it keeps the page's menus working in a background tab while a keys import runs. Neither makes a request.
