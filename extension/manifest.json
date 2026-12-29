@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "PromptPort 7.1.10",
-  "version": "7.1.10",
+  "name": "PromptPort 7.7.8",
+  "version": "7.7.8",
   "description": "Export and import voice-bot prompts as markdown ZIPs (5 buckets or 2 buckets), plus Magic Port — migrate a full bot (prompt + configurations) from a 5-field dashboard to a 2-field dashboard.",
   "minimum_chrome_version": "116",
   "permissions": [
@@ -92,12 +92,33 @@
     },
     {
       "matches": [
-        "https://panels.gorezolv.com/*",
+        "https://panels.gorezolv.com/*"
+      ],
+      "js": [
+        "settings.js",
+        "unzip.js",
+        "recording.js",
+        "client-template.js"
+      ],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    },
+    {
+      "matches": [
         "https://client-panel.qa.devrezolv.com/*"
       ],
       "js": [
         "settings.js",
-        "recording.js"
+        "host.js",
+        "zip.js",
+        "unzip.js",
+        "turndown.js",
+        "turndown-plugin-gfm.js",
+        "marked.min.js",
+        "extract.js",
+        "recording.js",
+        "client-template.js",
+        "content.js"
       ],
       "run_at": "document_idle",
       "world": "ISOLATED"

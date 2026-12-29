@@ -2,8 +2,7 @@
 (function () {
   "use strict";
   var S = window.PPSettings;
-  var TOOLS = ["prompt", "keys", "magic", "audio"];
-  var BOT = ["prompt", "keys", "magic"];
+  var TOOLS = ["prompt", "keys", "magic", "audio", "template"];
   function $(id) { return document.getElementById(id); }
   var st = S.all(), loaded = false;
 
@@ -17,14 +16,9 @@
     $("tools").hidden = !st.on;
     if (!st.on) $("newer").hidden = true;
     TOOLS.forEach(function (k) { set($("sw-" + k), st[k]); });
-    var n = BOT.filter(function (k) { return st[k]; }).length;
-    set($("sw-all"), n === BOT.length);
-    var part = n > 0 && n < BOT.length;   // shown on the row only when some, not all, are on
-    $("d-all").textContent = part ? n + " of 3 bot tools on" : "All three bot tools";
-    $("d-all").className = part ? "part" : "sr-only";
     if (loaded) $("tools").removeAttribute("aria-busy");
   }
-  var NAMES = { on: "PromptPort", prompt: "Main Prompt", keys: "Post Call Analysis", magic: "Magic Port", audio: "Call recording" };
+  var NAMES = { on: "PromptPort", prompt: "Main Prompt", keys: "Post Call Analysis", magic: "Magic Port", audio: "Download Call Recordings", template: "Create Voicebot Template" };
   function say(t) { var l = $("live"); l.textContent = ""; setTimeout(function () { l.textContent = t; }, 50); }
   // Nothing is saved before the stored switches are read (else the defaults
   // could overwrite them); a failed save redraws what is really stored.
@@ -35,11 +29,6 @@
   }
 
   $("sw-on").addEventListener("click", function () { st.on = !st.on; save(); say("PromptPort " + (st.on ? "on" : "off")); });
-  $("sw-all").addEventListener("click", function () {
-    var v = !BOT.every(function (k) { return st[k]; });
-    BOT.forEach(function (k) { st[k] = v; });
-    save(); say("All 3 bot tools " + (v ? "on" : "off"));
-  });
   TOOLS.forEach(function (k) {
     $("sw-" + k).addEventListener("click", function () { st[k] = !st[k]; save(); say(NAMES[k] + " " + (st[k] ? "on" : "off")); });
   });

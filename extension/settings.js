@@ -7,7 +7,8 @@
  *   prompt  Main Prompt: export / import / find
  *   keys    Post Call Analysis: keys export / import; Client analysis download
  *   magic   Magic Port: full-bot export / import
- *   audio   Call recording download button
+ *   audio   Call recording download button (Rezolv Client panel)
+ *   template  Create Voicebot Template from Magic Port ZIPs: the dock on the client panel
  * A tool works only when the main switch AND its own switch are on. Every
  * script asks PPSettings.has(tool) before it shows or does anything, and
  * re-checks on PPSettings.onChange (all open tabs update at once).
@@ -42,7 +43,7 @@
   "use strict";
   if (window.PPSettings) return;
   var KEY = "ppSwitches";
-  var DEFAULTS = { on: false, prompt: true, keys: true, magic: true, audio: true };
+  var DEFAULTS = { on: false, prompt: true, keys: true, magic: true, audio: true, template: true };
   var cur = clone(DEFAULTS), fns = [];
   function clone(o) { var r = {}; for (var k in o) r[k] = o[k]; return r; }
   function merge(v) {
@@ -50,22 +51,25 @@
     if (v && typeof v === "object") for (var k in DEFAULTS) if (typeof v[k] === "boolean") r[k] = v[k];
     return r;
   }
-  // Where the dock stands on the page: { y: 0 top … 1 bottom }, its own key (it is
+  // Where the dock stands on the page: { y: 0 … 1 along its border (top to bottom,
+  // left to right), s: "left" | "top" | "bottom" (none: right) }, its own key (it is
   // no switch). null = never moved. One place for every page and tab.
-  var DOCK = "ppDock", dockY = null, dockFns = [];
+  var DOCK = "ppDock", dockY = null, dockS = "", dockFns = [];
+  function cleanS(v) { var s = v && v.s; return s === "left" || s === "top" || s === "bottom" ? s : ""; }
+  function dockVal(y, s) { return s ? { y: y, s: s } : { y: y }; }
   function cleanY(v) { var y = v && v.y; return typeof y === "number" && y >= 0 && y <= 1 ? y : null; }
   function setDock(v) {
-    var y = cleanY(v);
-    if (y === dockY) return;
-    dockY = y;
-    dockFns.forEach(function (f) { try { f(dockY); } catch (e) {} });
+    var y = cleanY(v), s = y === null ? "" : cleanS(v);
+    if (y === dockY && s === dockS) return;
+    dockY = y; dockS = s;
+    dockFns.forEach(function (f) { try { f(dockY, dockS); } catch (e) {} });
   }
   // ---- the choices a new copy starts with (see the top) -------------------------
   var KEEP = "promptport-switches", fresh = false, stored = false, dockKnown = false;
   function keep() {   // only the copy in use, and only what is really stored
     if (!onPage || !known || !stored || !used || !alive()) return;
     try {
-      var t = JSON.stringify({ sw: cur, dock: dockY === null ? null : { y: dockY } });
+      var t = JSON.stringify({ sw: cur, dock: dockY === null ? null : dockVal(dockY, dockS) });
       if (localStorage.getItem(KEEP) !== t) localStorage.setItem(KEEP, t);
     } catch (e) {}
   }
@@ -85,7 +89,7 @@
     if (!onPage || !fresh || !alive()) return;
     if (!lookT) lookT = setInterval(function () { if (!document.hidden || !fresh || !alive()) { if (!alive()) fresh = false; adopt(); } }, 1000);
     var v = kept(), o = {};
-    if (v) { o[KEY] = merge(v.sw); if (cleanY(v.dock) !== null && dockKnown && dockY === null) o[DOCK] = { y: v.dock.y }; }
+    if (v) { o[KEY] = merge(v.sw); if (cleanY(v.dock) !== null && dockKnown && dockY === null) o[DOCK] = dockVal(v.dock.y, cleanS(v.dock)); }
     else if (others().length || legacyOn()) { o[KEY] = merge({ on: true }); }
     else return;
     fresh = false;
@@ -253,11 +257,13 @@
     has: function (tool) { return !!(used && cur.on && (tool == null || cur[tool])); },
     onChange: function (f) { fns.push(f); },
     dock: function () { return dockY; },
+    dockSide: function () { return dockS; },
     onDock: function (f) { dockFns.push(f); },       // moved in another tab
-    saveDock: function (y) {
-      var o = {}; o[DOCK] = { y: y };
-      if (cleanY(o[DOCK]) === null || y === dockY) return;
-      dockY = y;
+    saveDock: function (y, s) {
+      s = cleanS({ s: s });
+      var o = {}; o[DOCK] = dockVal(y, s);
+      if (cleanY(o[DOCK]) === null || (y === dockY && s === dockS)) return;
+      dockY = y; dockS = s;
       try { area().set(o, function () { void chrome.runtime.lastError; }); } catch (e) {}   // not kept: it stands here until the page is left
     },
     me: me,                                          // marks this copy's own things on the page

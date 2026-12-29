@@ -21,7 +21,7 @@
   if (window.__ppBridge) return;
   var NS = "PROMPTPORT_BRIDGE";
   var FROM_PAGE = { "assistant-data": 1, "captures": 1, "call-record": 1 };     // interceptor → extension
-  var TO_PAGE = { "request-latest": 1, "tool-fix": 1, "call-record-request": 1, "frames": 1 };       // extension → interceptor
+  var TO_PAGE = { "request-latest": 1, "tool-fix": 1, "call-record-request": 1, "frames": 1, "keep-bots": 1 };       // extension → interceptor
   // Saved now (the isolated world's own built-ins, untouchable by the page).
   var CE = window.CustomEvent;
   var dispatch = EventTarget.prototype.dispatchEvent;

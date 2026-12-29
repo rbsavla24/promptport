@@ -98,5 +98,14 @@
   }
   hiddenSleep.beat = null;
   window.PPHiddenSleep = hiddenSleep;
-  window.PPHost = { layout: layout, inApp: inApp };
+  // The Rezolv Client panel: /client/ on the production panel host, a host of its
+  // own on QA. No bot is edited there: the dock shows Import only (Magic Port →
+  // "Create Voicebot Template", client-template.js).
+  function isClient() {
+    try {
+      return /^client-panel\.qa\.devrezolv\.com$/i.test(location.hostname) ||
+        (/^panels\.gorezolv\.com$/i.test(location.hostname) && /^\/client(?:\/|$)/i.test(location.pathname));
+    } catch (e) { return false; }
+  }
+  window.PPHost = { layout: layout, inApp: inApp, isClient: isClient };
 })();

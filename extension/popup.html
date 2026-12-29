@@ -24,11 +24,9 @@
     .sw:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
     .sw:disabled { color: var(--ink); cursor: default; background: transparent; transform: none; }
     .sw.row { width: calc(100% + 16px); height: 36px; margin: 0 -8px; padding: 0 8px; border-radius: 10px; gap: 10px; }
-    .sw.row.sub { padding-left: 36px; }
     .sw.main { flex: none; height: 32px; margin-right: -8px; padding: 0 8px; border-radius: 8px; gap: 8px; }
     .sw svg { flex: none; }
     .nm { flex: 1; min-width: 0; white-space: nowrap; }
-    .part { flex: none; font-size: 13px; line-height: 18px; color: var(--grey); white-space: nowrap; }
     .state { font-size: 13px; line-height: 18px; font-weight: 600; }
     .tk { flex: none; width: 36px; height: 20px; padding: 2px; border-radius: 10px; background: var(--track-off); transition: background-color .16s; }
     .tk::after { content: ""; display: block; width: 16px; height: 16px; border-radius: 8px; background: var(--white); transition: transform .16s; }
@@ -40,7 +38,7 @@
     .newer { margin: 12px 0 0; font-size: 13px; line-height: 18px; color: var(--grey); }
     /* the board's gentle icon pulse, neighbours out of step */
     .idle { transform-origin: center; animation: pp-idle 1.8s ease-in-out infinite; }
-    #sw-all > .idle, #sw-audio > .idle { animation-delay: .25s; }
+    #sw-audio > .idle, #sw-template > .idle { animation-delay: .25s; }
     #sw-prompt > .idle { animation-delay: .5s; }
     #sw-keys > .idle { animation-delay: .75s; }
     @keyframes pp-idle { 50% { transform: scale(1.22); } }
@@ -70,30 +68,30 @@
   <div class="rule"></div>
   <main>
     <div class="sr-only" id="live" role="status" aria-live="polite"></div>
-    <div class="off-note" id="off"><p>PromptPort is off. Nothing shows on any page.</p><p>Turn it on, then open a bot page: the PromptPort dock appears at the right edge.</p></div>
+    <div class="off-note" id="off"><p>PromptPort is off. Nothing shows on any page.</p><p>Turn it on, then open a bot page: the PromptPort dock appears at the edge of the page.</p></div>
     <p class="newer" id="newer" hidden>A newer PromptPort is in use on this page.</p>
     <div id="tools" hidden aria-busy="true">
-      <div class="lb">Bots</div>
-      <button type="button" class="sw row" id="sw-all" role="switch" aria-checked="false" aria-labelledby="t-all" aria-describedby="d-all">
-        <svg class="idle" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l8 4-8 4-8-4zM4 12l8 4 8-4M4 16l8 4 8-4"/></svg>
-        <span class="nm" id="t-all">Everything</span><span class="sr-only" id="d-all">All three bot tools</span><span class="tk" aria-hidden="true"></span>
-      </button>
-      <button type="button" class="sw row sub" id="sw-prompt" role="switch" aria-checked="false" aria-labelledby="t-prompt" aria-describedby="d-prompt">
-        <svg class="idle" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h7l4 4v12H7zM14 4v4h4M9.5 12.5h5M9.5 16h5"/></svg>
+      <div class="lb">Prompts</div>
+      <button type="button" class="sw row" id="sw-prompt" role="switch" aria-checked="false" aria-labelledby="t-prompt" aria-describedby="d-prompt">
+        <svg class="idle" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4h7l4 4v12H7zM14 4v4h4M9.5 12.5h5M9.5 16h5"/></svg>
         <span class="nm" id="t-prompt">Main Prompt</span><span class="tk" aria-hidden="true"></span>
       </button>
-      <button type="button" class="sw row sub" id="sw-keys" role="switch" aria-checked="false" aria-labelledby="t-keys" aria-describedby="d-keys">
-        <svg class="idle" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19h14M8 16v-4M12 16V8M16 16v-6"/></svg>
+      <button type="button" class="sw row" id="sw-keys" role="switch" aria-checked="false" aria-labelledby="t-keys" aria-describedby="d-keys">
+        <svg class="idle" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19h14M8 16v-4M12 16V8M16 16v-6"/></svg>
         <span class="nm" id="t-keys">Post Call Analysis</span><span class="tk" aria-hidden="true"></span>
       </button>
-      <button type="button" class="sw row sub" id="sw-magic" role="switch" aria-checked="false" aria-labelledby="t-magic" aria-describedby="d-magic">
-        <svg class="idle" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l1.8 4.7 4.7 1.8-4.7 1.8L12 17l-1.8-4.7-4.7-1.8 4.7-1.8zM18.5 16l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg>
+      <button type="button" class="sw row" id="sw-magic" role="switch" aria-checked="false" aria-labelledby="t-magic" aria-describedby="d-magic">
+        <svg class="idle" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l1.8 4.7 4.7 1.8-4.7 1.8L12 17l-1.8-4.7-4.7-1.8 4.7-1.8zM18.5 16l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg>
         <span class="nm" id="t-magic">Magic Port</span><span class="tk" aria-hidden="true"></span>
       </button>
-      <div class="lb">Audio file</div>
+      <div class="lb">Client Panel</div>
       <button type="button" class="sw row" id="sw-audio" role="switch" aria-checked="false" aria-labelledby="t-audio" aria-describedby="d-audio">
         <svg class="idle" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4.5a2.5 2.5 0 0 1 2.5 2.5v4.5a2.5 2.5 0 0 1-5 0V7A2.5 2.5 0 0 1 12 4.5zM7 11.5a5 5 0 0 0 10 0M12 16.5v3"/></svg>
-        <span class="nm" id="t-audio">Call recording</span><span class="tk" aria-hidden="true"></span>
+        <span class="nm" id="t-audio">Download Call Recordings</span><span class="tk" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="sw row" id="sw-template" role="switch" aria-checked="false" aria-labelledby="t-template" aria-describedby="d-template">
+        <svg class="idle" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5h14v14H5zM12 9v6M9 12h6"/></svg>
+        <span class="nm" id="t-template">Create Voicebot Template</span><span class="tk" aria-hidden="true"></span>
       </button>
       <!-- per-tool descriptions and the hint: the design shows no sub-lines, so they are for screen readers only -->
       <div class="sr-only">
@@ -101,6 +99,7 @@
         <span id="d-keys">Export and import analysis keys</span>
         <span id="d-magic">Copy a whole bot to another bot</span>
         <span id="d-audio">Download button on calls</span>
+        <span id="d-template">Create templates from Magic Port files</span>
         <p id="hint">Changes apply right away to all open tabs.</p>
       </div>
     </div>

@@ -128,21 +128,27 @@
     var m = String(url || "").match(BOT_SCOPED_RE);
     return m ? m[1].toLowerCase() : "";
   }
+  // While the list export runs (keepBots) the other bots' entries stay: the page
+  // does not ask again for a bot it has just loaded. Only the open bot's are ever
+  // handed out (answer). The end of the export, or a page reload, clears them.
+  var keepBots = false;
+  function dropOtherBots() {
+    if (gatewayBot) Object.keys(gateway).forEach(function (u) {
+      var id = gwUrlBotId(u);
+      if (id && id !== gatewayBot) delete gateway[u];
+    });
+  }
   function pruneGateway() {
     var bot = pageBotId();
     if (bot === gatewayBot) return;
     gatewayBot = bot;
-    if (!bot) return;
-    Object.keys(gateway).forEach(function (u) {
-      var id = gwUrlBotId(u);
-      if (id && id !== bot) delete gateway[u];
-    });
+    if (!keepBots) dropOtherBots();
   }
   // The new layout saves with POST /v1/voiceagents/update/<id> and answers with
   // the saved agent: kept under the agent's own GET address (the store is keyed
   // by address, and the export looks the agent up there).
   var UPDATE_RE = /^(.*\/v1\/voiceagents\/)update\/([0-9a-f-]{36})\/?(?:[?#].*)?$/i;
-  var GW_MAX = 80;           // bounded: the bot list page prefetches every listed bot
+  var GW_MAX = 300;          // bounded: the bot list page prefetches every listed bot
   function recordGateway(url, method, data, bytes) {
     var m = (method || "GET").toUpperCase();
     var up = m === "POST" ? String(url || "").match(UPDATE_RE) : null;
@@ -165,10 +171,9 @@
     // Also on the bot LIST page (no bot in the address): it prefetches every
     // listed bot's agent and the voice catalogue, and a bot opened from the list
     // within ~30 s is NOT fetched again — those responses are the only copy.
-    // Once a bot page is open, pruneGateway drops the other bots' entries.
     pruneGateway();
     var id = gwUrlBotId(url);
-    if (id && gatewayBot && id !== gatewayBot) return;   // another bot's response
+    if (id && gatewayBot && id !== gatewayBot && !keepBots) return;   // another bot's response
     gateway[url] = { url: url, at: now(), data: data, bytes: bytes || 0 };
     var keys = Object.keys(gateway);
     if (keys.length > GW_MAX) {
@@ -546,7 +551,8 @@
     // 2-field bot: every kept gateway response for this bot (oldest first).
     try {
       pruneGateway();
-      var gw = Object.keys(gateway).map(function (u) { return gateway[u]; })
+      var gw = Object.keys(gateway).filter(function (u) { var id = gwUrlBotId(u); return !gatewayBot || !id || id === gatewayBot; })
+        .map(function (u) { return gateway[u]; })
         .sort(function (a, b) { return a.at - b.at; })
         .map(function (c) { return { url: c.url, at: c.at, data: c.data, key: ringKey, urlBot: gwUrlBotId(c.url) }; });
       if (gw.length || pageBotId()) post("captures", { list: gw, gateway: true, botId: gatewayBot });
@@ -637,6 +643,7 @@
       send("call-record", { calls: calls });
     }
     else if (msg.type === "frames") frames(msg.on);
+    else if (msg.type === "keep-bots") { pruneGateway(); keepBots = msg.on === true; if (!keepBots) dropOtherBots(); }
     else if (msg.type === "tool-fix") toolFixUntil = msg.on === true ? now() + TOOL_FIX_TTL : 0;
   });
 })();

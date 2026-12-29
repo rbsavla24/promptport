@@ -64,6 +64,7 @@
     var k = ppBusy();
     return k === "migrate" ? "A Magic Port migration is running. Wait for it to finish."
       : k === "export" ? "PromptPort is reading this bot. Wait for it to finish."
+      : k === "import" && isClient() ? "Creating the templates. Wait for it to finish."
       : k === "import" ? "An import is writing to this page. Wait for it to finish."
       : k === "replace" ? "Replace is writing to this page. Wait for it to finish."
       : "PromptPort is busy. Wait for the current job to finish.";
@@ -983,6 +984,7 @@
     var n = (r.config.data.variables || []).length;
     toast("Magic Port ZIP downloaded: " + n + " variables + configs" +
       (r.config.containsCredentials ? " (contains credentials)" : ""));
+    _mpLast = { missed: "", secret: !!r.config.containsCredentials };
     _lastDl = "Magic Port ZIP downloaded.";
     return true;
   }
@@ -1005,6 +1007,7 @@
   // Cancel for the Magic Port tab tour: the tour checks this between tabs,
   // skips the rest, goes back to the tab the user was on, and the run then
   // releases the busy lock as usual (downloadMagicPortDash2's finally).
+  var _mpLast = null;     // how the last 2-field export went (the list export's report)
   var _mpCancel = null;   // { req: bool } while a tour runs
   function mpCancelled() { return !!(_mpCancel && _mpCancel.req); }
   // The Magic Port zip's name: the bot's name (page-controlled) capped so the
@@ -1347,6 +1350,7 @@
     if (!tour.returnedTo && tour.start) msg += ". Couldn't return to " + tour.start;
     toast(msg);
     _lastDl = "Magic Port ZIP downloaded.";
+    _mpLast = { missed: tour.missed.join(", "), secret: !!built.config.containsCredentials };
     return true;
   }
 
@@ -4189,7 +4193,7 @@
   text-transform:none;letter-spacing:normal;word-spacing:normal;text-shadow:none;text-align:left;text-indent:0;white-space:normal;direction:ltr;
   line-height:20px;font-size:var(--fs-m);-webkit-text-stroke:0;text-decoration:none}
 .rs-launcher button,.rs-panel button,.rs-panel input,.rs-panel select{font-family:var(--rs-font)}
-/* ---- dock (the launcher): three round tool buttons at the right edge ---- */
+/* ---- dock (the launcher): three round tool buttons, at the right border unless RS_SIDE_CSS says otherwise ---- */
 .rs-launcher{position:fixed;right:var(--pp-right);top:var(--pp-dt);height:fit-content;z-index:2147483647;touch-action:none;user-select:none;-webkit-user-select:none;
   width:52px;box-sizing:border-box;padding:4px;display:flex;flex-direction:column;align-items:center;gap:4px;
   background:var(--white);border:1px solid var(--line);border-radius:26px;box-shadow:var(--sh);
@@ -4203,6 +4207,8 @@
 .rs-tab{position:relative;width:40px;height:40px;flex:none;box-sizing:border-box;margin:0;padding:0;border:0;border-radius:20px;display:flex;align-items:center;justify-content:center;
   background:transparent;color:var(--grey);cursor:pointer;text-decoration:none;transition:background-color .15s,color .15s,transform .12s}
 .rs-tab[hidden]{display:none}
+/* client panel: Import alone, in its usual middle place of a full-size dock */
+.rs-dock-one .rs-tab[hidden]{display:flex;visibility:hidden}
 @media(hover:hover){.rs-tab:hover{background:var(--quiet);color:var(--ink)}}
 .rs-tab.active,.rs-tab.rs-busy,.rs-tab.active:hover,.rs-tab.rs-busy:hover{background:var(--tint);color:var(--green)}
 .rs-launcher.rs-fileover .rs-tab:not(.active):not(.rs-busy){background:transparent}
@@ -4621,7 +4627,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
 .rs-tk-r5{animation:rs-tk-slow 3.2s cubic-bezier(.3,.5,.5,1) 2.5s 1 both}
 .rs-tk-r6{animation:rs-tk-slow 3.5s cubic-bezier(.3,.5,.5,1) 6s infinite both}
 /* the pill: beside the working button, or (rs-tk-low) at the bottom, centred */
-.rs-tk-pillbox{position:absolute;left:12px;right:var(--tk-pr);top:var(--tk-pt);display:flex;justify-content:flex-end;--tk-dx:12px;--tk-dy:0px}
+.rs-tk-pillbox{position:absolute;left:var(--tk-pl,12px);right:var(--tk-pr);top:var(--tk-pt);display:flex;justify-content:flex-end;--tk-dx:12px;--tk-dy:0px}
 .rs-tk-low .rs-tk-pillbox{top:auto;bottom:var(--tk-pb);justify-content:center;--tk-dx:0px;--tk-dy:10px}
 .rs-tk-pill{box-sizing:border-box;min-width:0;min-height:34px;padding:7px 14px 7px 12px;display:flex;align-items:center;gap:8px;background:var(--white);border:1px solid var(--line);border-radius:17px;box-shadow:0 6px 20px rgba(23,33,30,.10);
   color:var(--ink);font-size:var(--fs-m);line-height:18px;font-weight:600;animation:rs-tk-pill .35s ease-out .25s both}
@@ -4682,9 +4688,20 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
         // card is open, a toast is showing or there is no room beside the dock.
         var card = UI.card && UI.card.isConnected ? UI.card.getBoundingClientRect() : null;
         var ts = UI.root.querySelector(".rs-toasts");
-        var low = !!card || !!(ts && ts.firstChild) || dl - 24 < c.nat;
+        var side = dockSide(), pl = 12;
+        var low = side !== "right" || !!card || !!(ts && ts.firstChild) || dl - 24 < c.nat;
         var pr = Math.round(w - dl + 12), pt = Math.round(Math.max(12, Math.min(h - 46, y - 17))), nopill = false;
-        if (low) {
+        if (low && side !== "right") {
+          // Centred at the bottom; beside the dock and the card, on the roomier side, if they stand there.
+          pr = 12;
+          var band = h - (UI.host.hasAttribute("data-pp-lift") ? 98 : 24) - 48, a = w, z = 0;
+          [dk, card].forEach(function (q) {
+            if (!q || !q.width || (q.bottom - lr.top) * k < band) return;
+            a = Math.min(a, (q.left - lr.left) * k); z = Math.max(z, (q.right - lr.left) * k);
+          });
+          if (z > 0 && w / 2 + c.nat / 2 + 12 > a && w / 2 - c.nat / 2 - 12 < z) { if (a > w - z) pr = Math.round(w - a + 12); else pl = Math.round(z + 12); }
+          nopill = w - pr - pl < 140;
+        } else if (low) {
           var edge = card ? (card.left - lr.left) * k : dl;   // our own UI starts here …
           var down = (Math.max(card ? card.bottom : 0, dk ? dk.bottom : 0) - lr.top) * k;   // … and ends here
           var clear = down < h - (UI.host.hasAttribute("data-pp-lift") ? 98 : 24) - 48;     // the pill fits underneath it
@@ -4692,12 +4709,12 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
           pr = w / 2 + c.nat / 2 + 12 > edge && (edge - 24 >= c.nat || !clear) ? Math.max(12, Math.round(w - edge + 12)) : 12;
           nopill = w - pr - 12 < 140;                         // no room at all: the card's own status line and the dock's ring say it
         }
-        var key = [Math.round(x), Math.round(y), d, low, pr, pt, nopill].join();
+        var key = [Math.round(x), Math.round(y), d, low, pr, pl, pt, nopill].join();
         if (key === c.key) return;
         c.key = key;
         L.style.setProperty("--tk-x", x.toFixed(1) + "px"); L.style.setProperty("--tk-y", y.toFixed(1) + "px");
         L.style.setProperty("--tk-d", d + "px");
-        L.style.setProperty("--tk-pr", pr + "px"); L.style.setProperty("--tk-pt", pt + "px");
+        L.style.setProperty("--tk-pr", pr + "px"); L.style.setProperty("--tk-pl", pl + "px"); L.style.setProperty("--tk-pt", pt + "px");
         L.classList.toggle("rs-tk-low", low); L.classList.toggle("rs-tk-nopill", nopill);
       } catch (e) {}
     }
@@ -4791,6 +4808,31 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   var RS_LIFT_CSS =
     ":host([data-pp-lift]){--pp-bot:86px}" +
     ":host([data-pp-lift][data-pp-coexist]){--pp-bot:170px}";
+  // The dock on another border than the right one, and what stands beside it.
+  var RS_SIDE_CSS = `
+:host{--pp-db:var(--pp-bot);--pp-dl:max(12px,12px + (100% - 24px - var(--pp-dh))*var(--pp-y));
+  --pp-cl:max(12px,min(100% - 332px,var(--pp-dl) + var(--pp-dh)/2 - 160px))}   /* the card, centred on a flat dock */
+:host([data-pp-low]:not([data-pp-coexist])){--pp-db:12px}
+@keyframes rs-in-l{from{opacity:0;transform:translateX(-18px) scale(.96)}}
+@keyframes rs-in-t{from{opacity:0;transform:translateY(-18px) scale(.96)}}
+@keyframes rs-in-b{from{opacity:0;transform:translateY(18px) scale(.96)}}
+:host([data-pp-side="left"]) .rs-launcher{right:auto;left:var(--pp-right)}
+:host([data-pp-side="left"]) .rs-panel{right:auto;left:var(--pp-card-right);transform-origin:left center}
+:host([data-pp-side="left"]) .rs-panel.rs-enter{animation-name:rs-in-l}
+:host([data-pp-side="left"]) .rs-tip{right:auto;left:54px}
+:host([data-pp-side="top"]) .rs-launcher,:host([data-pp-side="bottom"]) .rs-launcher{right:auto;left:var(--pp-dl);width:fit-content;height:52px;flex-direction:row}
+:host([data-pp-side="top"]) .rs-launcher{top:12px}
+:host([data-pp-side="bottom"]) .rs-launcher{top:auto;bottom:var(--pp-db)}
+:host([data-pp-side="top"]) .rs-panel,:host([data-pp-side="bottom"]) .rs-panel{right:auto;left:var(--pp-cl);max-width:calc(100% - 24px)}
+:host([data-pp-side="top"]) .rs-panel{top:76px;max-height:calc(100% - 76px - var(--pp-cb));transform-origin:center top}
+:host([data-pp-side="bottom"]) .rs-panel{top:auto;bottom:calc(var(--pp-db) + 64px);max-height:calc(100% - var(--pp-db) - 64px - var(--pp-ct));transform-origin:center bottom}
+:host([data-pp-side="top"]) .rs-panel.rs-enter{animation-name:rs-in-t}
+:host([data-pp-side="bottom"]) .rs-panel.rs-enter{animation-name:rs-in-b}
+:host([data-pp-side="top"]) .rs-tip,:host([data-pp-side="bottom"]) .rs-tip{right:auto;left:50%;translate:-50% 0}
+:host([data-pp-side="top"]) .rs-tip{top:54px}
+:host([data-pp-side="bottom"]) .rs-tip{top:auto;bottom:54px}
+`;
+  var RS_SIDE_BAR = ':host([data-pp-side="bottom"]) .rs-bl-bar{bottom:calc(var(--pp-db) + 64px)}';
   var PP_HOST_ID = "promptport-host-v41";
   var PP_VERSION = (function () { try { return chrome.runtime.getManifest().version || "4.1.0"; } catch (e) { return "4.1.0"; } })();
   // This copy's id, on everything it puts on the page: another copy's things are never touched.
@@ -4894,7 +4936,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
     try { host.style.all = "initial"; } catch (e) {}
     var root = host.attachShadow({ mode: "closed" });   // closed: the page can't reach in via host.shadowRoot (UI.root keeps our reference)
     var st = document.createElement("style");
-    st.textContent = RS_CSS + RS_LIFT_CSS + RS_EXTRA.join("");
+    st.textContent = RS_CSS + RS_LIFT_CSS + RS_SIDE_CSS + RS_EXTRA.join("") + RS_SIDE_BAR;
     root.appendChild(st);
     // Rezolv voicebot panels (production + QA) have a fixed save bar along the
     // bottom (Review / Discard / Save): lift the launcher, panel and toasts
@@ -4908,6 +4950,11 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
     } catch (e) {}
     var seen = function () { host.toggleAttribute("data-pp-hidden", document.hidden); };
     seen(); document.addEventListener("visibilitychange", seen);
+    // Client panel: a press on the dock is not a press "outside" the page's open
+    // window (which could close it). Our own handlers inside have run by then.
+    if (isClient()) ["pointerdown", "mousedown", "touchstart", "click", "focusin"].forEach(function (ty) {
+      host.addEventListener(ty, function (e) { e.stopPropagation(); }, { passive: true });
+    });
     // Live under <html>, not <body>: a body with transform/filter/contain would
     // otherwise become the containing block of our position:fixed UI.
     (document.documentElement || document.body).appendChild(host);
@@ -4976,7 +5023,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   }
 
   // The dock (UI.launcher: it replaced the launcher pill and the card's tab strip).
-  // It is always in sight, and can be dragged up and down (dockPlace).
+  // It is always in sight, and can be dragged along and to any border (dockPlace).
 
   // ---- only inside the dashboard app -------------------------------------
   // On the 2-field panel host the scripts load on every page of the host (so
@@ -4988,7 +5035,11 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   // Toolbar switches (settings.js): a tool works only when PromptPort and its own switch are on.
   function ppOn(tool) { try { return !!(window.PPSettings && window.PPSettings.has(tool)); } catch (e) { return false; } }
   // Magic Port counts only where it exists (not on the POC sites).
-  function ppPanelOn() { return ppOn("prompt") || (ppOn("magic") && !!window.MagicPort); }
+  function ppPanelOn() { return isClient() ? ppOn("template") : _bl || isBotList() ? ppOn("magic") && !!window.MagicPort : ppOn("prompt") || (ppOn("magic") && !!window.MagicPort); }
+  // The Rezolv Client panel (v7.3): the dock is there with Import only, for a Magic
+  // Port ZIP. Everything else that asks ppInApp() stays off on those pages.
+  function isClient() { try { return !!(window.PPHost && window.PPHost.isClient && window.PPHost.isClient()); } catch (e) { return false; } }
+  function ppShown() { return ppInApp() || isClient(); }
   function ppOffText(name) { return name + " is turned off. Click the PromptPort icon in Chrome's toolbar and turn on " + name + " to use this file."; }
   function ppShowHost(on) {
     try {
@@ -5005,13 +5056,13 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
     _appPath = p;
     dockSync();   // another bot: its own not-saved state
     aboutBotLook();
-    if (ppInApp() && ppPanelOn()) { ensureUI(); ppShowHost(true); }
+    if (ppShown() && ppPanelOn()) { ensureUI(); ppShowHost(true); }
     else { if (UI.card) closePanel(); ppShowHost(false); }
   }
 
   function ensureUI() {
     // _swAfterTask: a task finished after its switch went off — its report still shows.
-    if ((!ppInApp() || !ppPanelOn()) && !_mpRun && !_swAfterTask) { ppShowHost(false); return; }
+    if ((!ppShown() || !ppPanelOn()) && !_mpRun && !_swAfterTask) { ppShowHost(false); return; }
     var root = ensureHost();
     // The page took our host out (and keepHost gave up for now): put it back.
     try { if (UI.host && !UI.host.isConnected && document.documentElement) document.documentElement.appendChild(UI.host); } catch (e) {}
@@ -5020,12 +5071,13 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
     root.appendChild(b);
     UI.launcher = b;
     dockSync();
-    try { dockPlace(window.PPSettings.dock()); window.PPSettings.onDock(function (y) { if (!_dockMoving) dockPlace(y); }); } catch (e) {}
+    try { dockPlace(window.PPSettings.dock(), window.PPSettings.dockSide()); window.PPSettings.onDock(function (y, s) { if (!_dockMoving) dockPlace(y, s); }); } catch (e) {}
     window.addEventListener("resize", dockMoved);
     wireEscape(root);
     // The toast live region exists before its first message, so it is announced.
     if (!root.querySelector(".rs-toasts")) { var tw = el("div", "rs-toasts"); tw.setAttribute("role", "status"); tw.setAttribute("aria-live", "polite"); root.appendChild(tw); }
-    mpInterruptNotice();   // a migration on this bot was cut off by a reload / login redirect
+    if (!isClient()) blInterrupted();
+    if (!isClient()) mpInterruptNotice();   // a migration on this bot was cut off by a reload / login redirect
   }
 
   // Escape closes the panel and returns focus to the launcher — from anywhere in
@@ -5053,6 +5105,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   // for a scrollbar, the right mouse button or PromptPort's own presses. The page
   // gets the press as usual. What the card held stays (see "Work kept in memory").
   function closeOnOutside(e) {
+    if (_bl && _bl.mode === "pick") return;   // the page is for choosing bots now
     if (!UI.card || !e.isTrusted || e.button || rgOwn(e)) return;
     var t = e.target;
     try {
@@ -5077,7 +5130,9 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   var DOCK_TOOLS = [["export", "Export", "exp"], ["import", "Import", "imp"], ["find", "Find", "find"]];
   function dockBtn(name) { try { return (UI.dock && UI.dock[name]) || null; } catch (e) { return null; } }
   function dockOpen(name) {
-    if (name === "import") renderImportHome();
+    if (_bl && _bl.mode !== "pick") blRender();
+    else if (isBotList()) blStart();
+    else if (name === "import" || isClient()) renderImportHome();
     else if (name === "find") renderFindReplace();
     else openPanel();
   }
@@ -5158,11 +5213,12 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   function dockSync() {
     try {
       var d = UI.launcher; if (!d || !UI.dock) return;
-      var busy = dockBusyTool(), open = UI.card ? currentTab : null;
-      var a = UI.root && UI.root.activeElement, at = a && d.contains(a) && a.id ? a.id.replace("rs-tab-", "") : (open || UI._dockAt || "export");
+      var busy = dockBusyTool(), open = UI.card ? currentTab : _bl && _bl.mode === "pick" ? "export" : null;
+      var a = UI.root && UI.root.activeElement, at = a && d.contains(a) && a.id ? a.id.replace("rs-tab-", "") : (open || UI._dockAt || "export"), cl = isClient(), bl = !cl && (!!_bl || isBotList());
+      if (cl) at = "import"; else if (bl) at = "export";
       DOCK_TOOLS.forEach(function (T) {
         var name = T[0], b = UI.dock[name]; if (!b) return;
-        var vis = name !== "find" || ppOn("prompt");
+        var vis = cl ? name === "import" : bl ? name === "export" : name !== "find" || ppOn("prompt");
         if (b.hidden === vis) b.hidden = !vis;
         if (!vis && at === name) at = "export";
         var on = open === name, wk = busy === name, dirty = !wk && dockIsDirty(name);
@@ -5175,14 +5231,15 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
         var tt = open && !on ? T[1] : "";
         if (b.title !== tt) b.title = tt;
       });
-      d.classList.toggle("rs-dock-open", !!open);
+      d.classList.toggle("rs-dock-open", !!open); d.classList.toggle("rs-dock-one", cl || bl); d.classList.toggle("rs-dock-exp", bl);
       DOCK_TOOLS.forEach(function (T) { var b = UI.dock[T[0]]; if (b) b.tabIndex = T[0] === at ? 0 : -1; });
-      UI.host.style.setProperty("--pp-dh", UI.dock.find.hidden ? "94px" : "138px");
+      UI.host.style.setProperty("--pp-dh", !cl && !bl && UI.dock.find.hidden ? "94px" : "138px");
       dockWatchSave();
     } catch (e) {}
   }
   // A dock button was pressed: the open tool closes, another tool opens.
   function dockActivate(name, kb) {
+    if (_bl && _bl.mode === "pick" && !UI.card) { blClosed(); return; }   // choosing bots: the button ends it
     UI._dockAt = name;
     if (UI.card && UI.card.isConnected && currentTab === name) { closePanel(kb); return; }
     if (UI.card && mpAckBlocks()) return;   // the "Not imported" report waits for its acknowledgement
@@ -5196,49 +5253,89 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   // moved), kept in chrome.storage.local (settings.js) and shared by all tabs. It
   // goes on the host as --pp-y; the CSS works out the rest, so a resized or zoomed
   // window, a save bar or a hidden Find button can't push the dock off the screen.
-  var _dockMoving = false, _dockSaveT = null;
-  function dockPlace(y) {
+  // It stands on one of the window's four borders: data-pp-side on the host
+  // ("left", "top", "bottom"; none: right). On top and bottom it lies flat and
+  // --pp-y runs from left to right. The card, messages and pill follow (RS_SIDE_CSS).
+  var _dockMoving = false, _dockSaveT = null, _dockLowT = null;
+  function dockSide() { return UI.host && UI.host.getAttribute("data-pp-side") || "right"; }
+  function dockFlat() { var s = dockSide(); return s === "top" || s === "bottom"; }
+  function dockPlace(y, side) {
     var s = UI.host.style;
+    if (side != null) {
+      if (/^(left|top|bottom)$/.test(side)) UI.host.setAttribute("data-pp-side", side); else UI.host.removeAttribute("data-pp-side");
+      dockLow();
+    }
     if (typeof y === "number" && y >= 0 && y <= 1) s.setProperty("--pp-y", String(y)); else s.removeProperty("--pp-y");
     dockMoved();
+  }
+  // At the bottom the dock stands on the border itself, and goes up only while
+  // the page shows its save bar there.
+  function dockLow() {
+    clearInterval(_dockLowT); _dockLowT = null;
+    var look = function () {
+      var low = false;
+      try { low = !isPoc() && (!isTwoField() || !pageBotId() || (d2NewUi() && !window.MagicPortDom.v2SaveBar())); } catch (e) {}
+      if (UI.host.hasAttribute("data-pp-low") !== low) { UI.host.toggleAttribute("data-pp-low", low); dockMoved(); }
+    };
+    if (dockSide() !== "bottom") { UI.host.removeAttribute("data-pp-low"); return; }
+    look(); _dockLowT = setInterval(function () { if (!document.hidden) look(); }, 300);
   }
   function dockMoved() {   // what stands beside the dock follows it
     try { var tw = UI.root.querySelector(".rs-toasts"); if (tw && tw.firstChild) placeToasts(tw); } catch (e) {}
     ppTakeover.place();
   }
-  // Its range right now, in its own pixels, measured from the CSS itself.
+  // Its range along its border right now, in its own pixels, measured from the CSS itself.
   function dockRoom() {
-    var d = UI.launcher, s = UI.host.style, was = s.getPropertyValue("--pp-y"), now = d.offsetTop;
-    var at = function (y) { s.setProperty("--pp-y", y); return d.offsetTop; };
+    var d = UI.launcher, s = UI.host.style, was = s.getPropertyValue("--pp-y"), flat = dockFlat();
+    var off = function () { return flat ? d.offsetLeft : d.offsetTop; }, now = off();
+    var at = function (y) { s.setProperty("--pp-y", y); return off(); };
     var lo = at("0"), mid = at(".5"), hi = at("1");
     if (was) s.setProperty("--pp-y", was); else s.removeProperty("--pp-y");
     return { now: now, lo: lo, hi: hi, zero: 2 * mid - hi };   // zero: where 0 is; lo can lie below it (--pp-min)
   }
-  function dockMoveTo(room, top) {
-    if (room.hi <= room.zero) return;   // the window is no taller than the dock
-    dockPlace(Math.round((Math.max(room.lo, Math.min(room.hi, top)) - room.zero) / (room.hi - room.zero) * 1e4) / 1e4);
+  function dockMoveTo(room, to) {
+    if (room.hi <= room.zero) { dockMoved(); return; }   // the window is no larger than the dock
+    dockPlace(Math.round((Math.max(room.lo, Math.min(room.hi, to)) - room.zero) / (room.hi - room.zero) * 1e4) / 1e4);
   }
   function dockSave() {
     _dockMoving = false;
-    try { window.PPSettings.saveDock(parseFloat(UI.host.style.getPropertyValue("--pp-y"))); } catch (e) {}
+    var y = parseFloat(UI.host.style.getPropertyValue("--pp-y"));
+    try { window.PPSettings.saveDock(isNaN(y) ? .5 : y, dockSide()); } catch (e) {}
   }
-  // Dragging starts after 5px up or down; anything less stays a click on the
-  // button. The click that ends a drag is swallowed.
+  // Dragging starts after 5px; anything less stays a click on the button. The
+  // dock slides along its border and goes over to another one when the pointer is
+  // clearly nearer to that. The click that ends a drag is swallowed.
   function dockDrag(d) {
     var hold = null, swallow = false, swT = null;
+    function nearest(e) {
+      var L = { left: e.clientX, right: window.innerWidth - e.clientX, top: e.clientY, bottom: window.innerHeight - e.clientY };
+      var now = dockSide(), best = now;
+      for (var k in L) if (L[k] < L[best] && L[k] + 40 < L[now]) best = k;
+      return best;
+    }
     function move(e) {
       if (!hold || e.pointerId !== hold.id) return;
       if (!e.buttons) { end(e); return; }   // released outside the window
-      var dy = e.clientY - hold.y;
       if (!hold.room) {
-        if (Math.abs(dy) < 5) return;
+        if (Math.hypot(e.clientX - hold.x, e.clientY - hold.y) < 5) return;
         try { d.setPointerCapture(hold.id); } catch (x) {}
         clearTimeout(_dockSaveT); _dockMoving = true;
-        hold.k = d.offsetHeight / (d.getBoundingClientRect().height || d.offsetHeight);
+        var r = d.getBoundingClientRect();
+        hold.k = d.offsetHeight / (r.height || d.offsetHeight);
+        // the window's own start in the dock's pixels, and where on the dock it is held
+        // (read before dockRoom, which moves the dock about to measure)
+        hold.zx = d.offsetLeft - r.left * hold.k; hold.zy = d.offsetTop - r.top * hold.k;
         hold.room = dockRoom();
+        hold.grab = (dockFlat() ? hold.x - r.left : hold.y - r.top) * hold.k;
         d.classList.add("rs-drag");
       }
-      dockMoveTo(hold.room, hold.room.now + dy * hold.k);
+      var side = nearest(e);
+      if (side !== dockSide()) {
+        dockPlace(parseFloat(UI.host.style.getPropertyValue("--pp-y")), side);
+        hold.room = dockRoom();
+        hold.grab = (dockFlat() ? d.offsetWidth : d.offsetHeight) / 2;
+      }
+      dockMoveTo(hold.room, dockFlat() ? e.clientX * hold.k + hold.zx - hold.grab : e.clientY * hold.k + hold.zy - hold.grab);
     }
     function end(e) {
       if (!hold || e.pointerId !== hold.id) return;
@@ -5254,7 +5351,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
     d.addEventListener("pointerdown", function (e) {
       swallow = false;
       if (e.button !== 0 || hold) return;
-      hold = { id: e.pointerId, y: e.clientY, room: null };
+      hold = { id: e.pointerId, x: e.clientX, y: e.clientY, room: null };
       window.addEventListener("pointermove", move, true);
       window.addEventListener("pointerup", end, true);
       window.addEventListener("pointercancel", end, true);
@@ -5263,13 +5360,18 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
       if (!swallow || e.detail === 0) return;   // (a key press on a button is no drag's click)
       e.preventDefault(); e.stopImmediatePropagation();
     }, true);
-    // Alt + Up / Down moves it 16px at a time.
+    // Alt + an arrow moves it 16px along its border; across, or on from the
+    // border's end, it goes to the border in that direction.
     d.addEventListener("keydown", function (e) {
-      if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown") || hold) return;
+      var to = { ArrowUp: "top", ArrowDown: "bottom", ArrowLeft: "left", ArrowRight: "right" }[e.key];
+      if (!e.altKey || !to || hold) return;
       e.preventDefault(); e.stopImmediatePropagation();
       _dockMoving = true; clearTimeout(_dockSaveT);
-      var room = dockRoom();
-      dockMoveTo(room, room.now + (e.key === "ArrowUp" ? -16 : 16));
+      var room = dockRoom(), back = to === "top" || to === "left", side = dockSide();
+      var along = dockFlat() === (to === "left" || to === "right");
+      if (along && (back ? room.now > room.lo + 1 : room.now < room.hi - 1)) dockMoveTo(room, room.now + (back ? -16 : 16));
+      else if (along) dockPlace(side === "left" || side === "top" ? 0 : 1, to);   // round the corner
+      else if (to !== side) dockPlace(parseFloat(UI.host.style.getPropertyValue("--pp-y")), to);
       _dockSaveT = setTimeout(dockSave, 300);
     }, true);
   }
@@ -5277,7 +5379,8 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   function dockDrop(fl) {
     if (UI.card && mpAckBlocks()) return;
     // A migration report not seen or not acknowledged yet comes first, as it does when Import is opened.
-    if (!_mpRun && (_pendingMp || mpInterruptedHere())) { renderImportHome(); return; }
+    if (!isClient() && !_mpRun && (_pendingMp || mpInterruptedHere())) { renderImportHome(); return; }
+    if (isClient()) { clientFiles(fl); return; }
     if (fl && fl.length > 1) {
       ++opGen;
       renderImportPlan({ error: "Drop one file at a time (a .zip holds a full set)." }, null);
@@ -5297,7 +5400,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
       b.innerHTML = IC[T[2]].replace("<svg ", '<svg class="rs-tab-ic" ') + IC.ring +
         '<span class="rs-tab-dot" aria-hidden="true"></span><span class="rs-tip" aria-hidden="true">' + esc(T[1]) + '</span>';
       b.setAttribute("aria-label", T[1]); b.setAttribute("aria-expanded", "false"); b.title = "";
-      b.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown");   // moves the dock (dockDrag)
+      b.setAttribute("aria-keyshortcuts", "Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight");   // moves the dock (dockDrag)
       b.addEventListener("click", function (e) { dockActivate(T[0], e.detail === 0); });
       // Arrow keys (and Home / End) move between the tools, as they did between the tabs.
       b.addEventListener("keydown", function (e) {
@@ -5506,12 +5609,14 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   function closePanel(returnFocus) {
     var hadFocus = !!(UI.card && UI.root && UI.root.activeElement && UI.card.contains(UI.root.activeElement));
     clearHighlights();   // Find highlights never outlive the panel
+    if (isClient()) { _clientList = null; ++opGen; }   // the client panel starts over after every close, also while files are read
     if (UI.card && _pendingMp && _pendingMp.ack === false && currentTab === "import") toast("The “Not imported” list is kept. Open Import to review it.", null, "info");
     if (UI.card && UI.card.parentNode) UI.card.remove();
     dropShellObservers();
     var wasTab = currentTab;
     UI.card = null; panel = null; currentTab = null;
     if (wasTab) UI._dockAt = wasTab;
+    blClosed();
     dockSync();
     if (returnFocus === true || (hadFocus && returnFocus !== false)) { try { (dockBtn(wasTab) && !dockBtn(wasTab).hidden ? dockBtn(wasTab) : dockBtn("export")).focus(); } catch (e) {} }
     try { var twc = UI.root && UI.root.querySelector(".rs-toasts"); if (twc && twc.firstChild) placeToasts(twc); } catch (e) {}
@@ -5574,6 +5679,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
     try { if (UI.root) [].slice.call(UI.root.querySelectorAll(".rs-toast-err")).forEach(function (x) { x.remove(); }); } catch (e) {}
   }
   function toast(msg, undoFn, kind) {
+    if (_bl && _bl.mode === "run") return;   // the list export has its own report
     _toastSeq++;
     var sticky = kind === "error";
     if (sticky) kind = "info";
@@ -5646,18 +5752,28 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
         P = { left: c.offsetLeft, top: c.offsetTop, width: c.offsetWidth, right: c.offsetLeft + c.offsetWidth };
       }
       wrap.classList.remove("rs-toasts-top");
-      wrap.style.width = "";
+      wrap.style.width = ""; wrap.style.left = "auto"; wrap.style.alignItems = "";
+      var from = dockSide();
+      // To the right of a box: the dock is on the left border, or a flat dock leaves no room on the left.
+      var after = function (B, max) {
+        var free = W - B.right - 24;
+        if (free < 160) return false;
+        wrap.style.right = "auto"; wrap.style.left = Math.round(B.right + 12) + "px"; wrap.style.bottom = "auto"; wrap.style.top = top;
+        wrap.style.alignItems = "flex-start"; wrap.style.maxWidth = Math.min(max, Math.round(free)) + "px";
+        return true;
+      };
       // beside: the dock's height, but a whole message (and the page's save bar) stays in sight
       var top = Math.round(Math.max(24, Math.min(Hh - (UI.host.hasAttribute("data-pp-lift") ? 178 : 104), L && L.height ? L.top : P ? P.top : 24))) + "px";
       if (P && P.width) {
         if (!side) {
-          if (P.top < 76) return false;   // room for a two-line message above the card
+          if (P.top < 76 || from === "top") return false;   // room for a two-line message above the card
           wrap.classList.add("rs-toasts-top");
           wrap.style.right = Math.round(W - P.right) + "px"; wrap.style.top = "auto";
           wrap.style.bottom = Math.round(Hh - P.top + 12) + "px";
           wrap.style.width = Math.round(P.width) + "px"; wrap.style.maxWidth = Math.round(P.width) + "px";
           return true;
         }
+        if (from !== "right" && (from === "left" || P.left - 24 < 220)) return W - P.right - 24 >= 220 && after(P, 520);
         if (P.left - 24 >= 220) {   // beside it
           wrap.style.right = Math.round(W - P.left + 12) + "px"; wrap.style.bottom = "auto";
           wrap.style.top = top;
@@ -5666,6 +5782,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
         }
         return false;
       }
+      if (L && L.width && (from === "left" || (from !== "right" && L.left - 24 < 220)) && after(L, 520)) return true;
       if (L && L.width) {
         wrap.style.right = Math.round(W - L.left + 12) + "px"; wrap.style.bottom = "auto";
         wrap.style.top = top;
@@ -5678,6 +5795,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
 
   // Open a file picker that accepts BOTH .zip and .md, routing by extension.
   function openAnyImportPicker() {
+    if (isClient()) { clientPick(); return; }
     pickFile(".zip,.md,.markdown,.txt,.csv,.json,application/zip,text/markdown,text/plain,text/csv,application/json", handleImportFile);
   }
 
@@ -5823,26 +5941,33 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   function renderImportHome() {
     ++opGen; // supersede any in-flight Export collect so it can't re-render over this tab
     if (_mpRun) { _mpRun.paint(); return; }   // a migration is running: show its progress, not the drop zone
+    if (isClient()) {
+      _pendingReview = _pendingMpConfirm = null;
+      if (_clientList) { renderClientList(); return; }
+    }
+    else {
     if (_pendingMp) { var pm = _pendingMp.out; _pendingMp = null; renderMagicPortResults(pm); return; }
     var cut = mpInterruptedHere();
     if (cut) { _mpCut = null; mpRunClear(); renderMagicPortResults(mpInterruptedOut(cut)); return; }
     if (_pendingResults) { var pr = _pendingResults; _pendingResults = null; renderImportResults(pr.results, pr.opts); return; }
     if (_pendingMpConfirm) { renderMagicPortConfirm(_pendingMpConfirm.config, _pendingMpConfirm.buf, _pendingMpConfirm.name, _pendingMpConfirm.ticks); return; }
     if (_pendingReview) { var rv = _pendingReview; renderImportPlan(rv.plan, rv.curMap, rv.src, rv.ropts, rv); return; }
+    }
     var body = shell("import");
     imScope("home");
     var dz = ppJob(el("button", "rs-dropzone rs-im-dz"));
     dz.type = "button";
     // Only the file types of the tools that are on (toolbar switches).
-    var kinds = ppOn("prompt") ? ".zip or .md" : ".zip";
-    dz.setAttribute("aria-label", "Choose a " + kinds + " file to import");
-    dz.innerHTML = '<svg class="rs-im-flow" aria-hidden="true"><rect/></svg>' + IC.tray + '<span class="rs-dz-title">Drop a ' + kinds + ' here</span>';
+    var kinds = isClient() ? "Magic Port .zip files" : ppOn("prompt") ? ".zip or .md" : ".zip";
+    dz.setAttribute("aria-label", isClient() ? "Choose Magic Port .zip files to import" : "Choose a " + kinds + " file to import");
+    dz.innerHTML = '<svg class="rs-im-flow" aria-hidden="true"><rect/></svg>' + IC.tray + '<span class="rs-dz-title">Drop ' + (isClient() ? "" : "a ") + kinds + ' here</span>';
     dz.addEventListener("click", openAnyImportPicker);
     dz.addEventListener("dragover", function (e) { e.preventDefault(); dz.classList.add("over"); });
     dz.addEventListener("dragleave", function () { dz.classList.remove("over"); });
     dz.addEventListener("drop", function (e) {
       e.preventDefault(); dz.classList.remove("over");
       var fl = e.dataTransfer && e.dataTransfer.files;
+      if (isClient()) { clientFiles(fl); return; }
       if (fl && fl.length > 1) {
         ++opGen;
         renderImportPlan({ error: "Drop one file at a time (a .zip holds a full set)." }, null);
@@ -5851,6 +5976,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
       handleImportFile(fl && fl[0]);
     });
     body.appendChild(dz);
+    if (isClient()) return;   // a Magic Port ZIP only: no keys sample, no prompt backup
     // Was "What happens to my file?" — re-purposed (Raj, 2026-12-02): downloads
     // the post-call analysis keys sample (Excel, 1 example row, type dropdown).
     var sampleRow = el("div", "rs-foot-meta rs-im-sample");
@@ -5959,8 +6085,76 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   }
   // The "another job holds the page" toast (import, export, Replace).
   var BUSY_MSG = "Wait for the current task to finish.";
+  // The client panel: Magic Port ZIPs become templates (client-template.js). One
+  // list to confirm, then each is filled and saved, then how it went.
+  var _clientList = null;   // the list to confirm; closing the card clears it (closePanel)
+  function clientFiles(files) {
+    files = [].slice.call(files || []);
+    if (!files.length) return;
+    var CT = window.PPClientTemplate;
+    if (CT.busy()) { toast("Templates are still being created. Finish or stop them first.", null, "info"); return; }
+    var my = ++opGen;
+    CT.readAll(files).then(function (items) {
+      if (my !== opGen) return;
+      if (!items.some(function (i) { return i.plan; }) && items.length === 1) { _clientList = null; renderImportPlan({ error: items[0].error }, null); return; }
+      _clientList = { items: items, done: false };
+      renderClientList();
+    });
+  }
+  function clientPick() {
+    var input = document.createElement("input");
+    input.type = "file"; input.accept = ".zip,application/zip"; input.multiple = true;
+    input.addEventListener("change", function () { clientFiles(input.files); });
+    input.click();
+  }
+  function renderClientList() {
+    var L = _clientList, items = L.items, ok = items.filter(function (i) { return i.plan; });
+    var n = L.done ? ok.length : ok.filter(function (i) { return !i.state; }).length;   // some may be saved already (clientAsk)
+    var body = freshPanel("Import");
+    imScope(L.done ? "res" : "review");
+    var many = function (k) { return k + (k === 1 ? " template" : " templates"); };
+    if (L.done) {
+      var saved = ok.filter(function (i) { return i.state === "saved"; }).length;
+      body.appendChild(callout(saved === items.length ? "ok" : "warn", saved + " of " + many(items.length) + " saved", items.stop || (saved ? "They now wait for review." : null)));
+    } else if (n) body.appendChild(callout("info", null, "Check that the right client is open. " + (window.PPClientTemplate.away() ? "The Voicebot templates page opens first. " : "") + "Each template is filled and saved, and the page refreshes after each one. Keep this tab open."));
+    items.forEach(function (it, i) {
+      var p = it.plan, kind = "ok", sub;
+      if (!p) { kind = "bad"; sub = it.error; }
+      else if (!L.done && !it.state) { sub = [p.from || "Magic Port", p.lang || "no language", p.tag || "no tag", p.vars.length + (p.vars.length === 1 ? " variable" : " variables")].join(" · "); if (!p.lang || !p.tag || !p.name || !p.id) kind = "warn"; }
+      else if (it.state === "saved") sub = it.saveAs ? "saved as " + it.saveAs + " (the name was taken)" : "saved";
+      else if (it.state === "unsure") { kind = "warn"; sub = "Save was pressed, but check it in the list"; }
+      else { kind = "skip"; sub = it.state === "skipped" ? "closed, not saved" : "not saved"; }
+      body.appendChild(imLine(IC.doc, p && p.name || it.name, sub, kind, i));
+    });
+    if (L.done || !n) { _clientList = null; addCloseRow(); return; }
+    var row = el("div", "rs-row rs-im-pair rs-ak-actions");
+    var go = ppJob(el("button", "rs-btn rs-btn-primary")), no = el("button", "rs-btn rs-btn-ghost");
+    go.type = no.type = "button";
+    imFace(go, IC_D.doc, "idle", "Create " + many(n)); imFace(no, IC_D.cross, "", "Cancel");
+    no.addEventListener("click", function () { _clientList = null; renderImportHome(); });
+    go.addEventListener("click", function () {
+      var why = window.PPClientTemplate.blocked();
+      if (why) { toast(why, null, "info"); return; }
+      if (ppBusy()) { toast(BUSY_MSG, null, "info"); return; }
+      _clientList = null;
+      closePanel(false);
+      clientGo(items);
+    });
+    row.appendChild(go); row.appendChild(no); footer().appendChild(row);
+  }
+  function clientReport(items) { ensureUI(); _clientList = { items: items, done: true }; renderClientList(); }
+  // The page came back somewhere else (a sign-in): the list again, to confirm.
+  function clientAsk(items) { ensureUI(); _clientList = { items: items, done: false }; renderClientList(); }
+  // Also after the refresh that follows each Save (client-template.js, resume).
+  function clientGo(items) {
+    ensureUI();
+    window.PPClientTemplate.createAll(items, { lock: function () { ppLock("import"); }, unlock: function () { ppUnlock("import"); } })
+      .then(clientReport, function (e) { renderImportPlan({ error: e.message }, null); });
+  }
+  window.PPClientUi = { pick: clientPick, go: clientGo, ask: clientAsk, report: clientReport };
   function handleImportFile(file, at) {
     if (!file) return;
+    if (isClient()) { clientFiles([file]); return; }
     at = at || ppHere();   // the bot the file was chosen on, before any wait
     if (_akBusy) { toast("A post-call analysis keys task is running. Wait for it to finish.", null, "info"); return; }
     if (_mpRun) { toast("A Magic Port migration is running. Wait for it to finish before importing another file.", null, "info"); return; }
@@ -10288,6 +10482,319 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
 :nth-child(4n)>:is(.rs-ex-sic,.rs-im-ic,.rs-fr-bic,.rs-mp-ic) svg,.rs-diff:nth-child(4n) .rs-diff-dot svg,.rs-row>.rs-btn+.rs-btn>svg{animation-delay:.75s}
 `);
 
+  // ===== Export from the bot list (v7.5) =====================================
+  // On the Rezolv and Ringg lists of bots the dock has Export only: the cards become a
+  // selection, and after Confirm each chosen bot is opened (in-app, the page is
+  // never reloaded), exported with the normal Magic Port export, and left again.
+  // The bots are only read. _bl: { mode: "pick" | "run" | "done", … }.
+  RS_EXTRA.push(`
+/* ---- bot list: chosen cards ---- */
+.rs-dock-exp #rs-tab-import{order:-1}   /* Export alone, in the middle place */
+.rs-bl{position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:2147483644}
+.rs-bl-box{position:absolute;box-sizing:border-box;border:2px solid transparent;border-radius:16px}
+.rs-bl-on{border-color:var(--green)}
+.rs-bl-tick{position:absolute;right:12px;top:12px;width:28px;height:28px;box-sizing:border-box;border-radius:14px;border:2px solid var(--grey);background:var(--white);display:flex;align-items:center;justify-content:center;color:var(--white)}
+.rs-bl-row{border-radius:12px}
+.rs-bl-row .rs-bl-tick{top:calc(50% - 14px)}
+.rs-bl-on .rs-bl-tick{background:var(--green);border-color:var(--green)}
+.rs-bl-tick svg{display:none}
+.rs-bl-on .rs-bl-tick svg{display:block}
+.rs-bl-rm{flex:none;width:28px;height:28px;padding:0;border:0;border-radius:14px;background:transparent;color:var(--grey);cursor:pointer;display:flex;align-items:center;justify-content:center}
+.rs-bl-rm:hover{background:var(--quiet);color:var(--ink)}
+.rs-bl-bar{position:fixed;left:12px;right:12px;bottom:20px;width:fit-content;max-width:calc(100% - 24px);margin:0 auto;box-sizing:border-box;display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px;padding:8px 10px 8px 18px;border:1px solid var(--line);border-radius:18px;background:var(--white);color:var(--ink);box-shadow:0 6px 20px rgba(23,33,30,.14);font-family:var(--rs-font);font-size:var(--fs-m);line-height:18px;font-weight:600;z-index:2147483646}
+.rs-bl-say{min-width:180px}
+.rs-bl-bar .rs-btn{font-family:var(--rs-font);flex:none;width:auto;min-width:108px}
+:host([data-pp-bl]) .rs-tk-pillbox{visibility:hidden}
+@media print{.rs-bl,.rs-bl-bar{display:none}}
+`);
+  var _bl = null, BL_KEY = "promptport-bot-export";
+  // The list pages: Rezolv (cards) and Ringg (rows).
+  var BL_LIST = { dash2: /^\/voicebot\/voice-agents\/?$/i, dash5: /^\/dashboard\/assistants\/?$/i };
+  function blListPath(path) {
+    try { var re = window.PPHost && BL_LIST[window.PPHost.layout()]; return !!re && re.test(path); } catch (e) { return false; }
+  }
+  function isBotList() { return blListPath(location.pathname); }
+  function blName(s) { return String(s || "").replace(/\s+/g, " ").trim(); }
+  function blCards() {
+    // Found by the link to the bot, so grid cards, wide cards and Ringg's rows are the same.
+    var out = [], seen = {}, rows = !isTwoField();
+    [].forEach.call(document.querySelectorAll(rows ? 'li a[href*="/assistants/"]' : 'a[href*="/voice-agents/"]'), function (l) {
+      var m = (rows || !l.search) && /\/(?:voice-agents|assistants)\/([0-9a-f-]{36})\/?$/i.exec(l.pathname), id = m && m[1].toLowerCase();
+      var a = id && !seen[id] && (l.closest("article") || l.closest('li,tr,[role="listitem"],[role="row"]') || l.parentElement);
+      var h = a && (rows ? l.querySelector("p") : a.querySelector("h1,h2,h3,h4,h5,h6"));
+      var name = h ? blName(h.textContent) : a && rows ? blName(l.getAttribute("aria-label")).replace(/^Open /, "") : "";
+      if (!name) return;
+      seen[id] = 1; out.push({ el: a, link: l, id: id, name: name, multi: rows && /[?&]orchestration=multi/i.test(l.search) });
+    });
+    return out;
+  }
+  async function blUntil(fn, ms) {
+    var end = Date.now() + ms;
+    for (;;) {
+      var v = null; try { v = fn(); } catch (e) {}
+      if (v) return v;
+      if (Date.now() > end || (_bl && _bl.stop)) return null;
+      await sleep(120);
+    }
+  }
+  // ---- choosing
+  var BL_EVENTS = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"];
+  function blTap(e) {
+    if (e.button || !_bl || _bl.mode !== "pick") return;
+    var c = blCards().filter(function (x) { return x.el.contains(e.target); })[0];
+    if (!c) return;
+    e.preventDefault(); e.stopImmediatePropagation();   // the card is chosen, not opened
+    if (e.type !== "click") return;
+    if (_bl.sel.has(c.id)) _bl.sel.delete(c.id); else _bl.sel.set(c.id, c.name);
+    blRender();
+  }
+  function blStart() {
+    _bl = { mode: "pick", sel: new Map(), layer: el("div", "rs-bl") };
+    _bl.layer.setAttribute("aria-hidden", "true");
+    UI.root.appendChild(_bl.layer);
+    BL_EVENTS.forEach(function (n) { window.addEventListener(n, blTap, true); });
+    window.addEventListener("keydown", blKeys, true);
+    UI.host.setAttribute("data-pp-bl", "");   // the bar takes the place of the animation's own pill
+    ppTakeover.lock("export", "Click the bots to export");
+    blRender(); blDraw(); dockSync();
+  }
+  function blPickOver() {   // the cards are the page's again
+    BL_EVENTS.forEach(function (n) { window.removeEventListener(n, blTap, true); });
+    window.removeEventListener("keydown", blKeys, true);
+    UI.host.removeAttribute("data-pp-bl");
+    try { _bl.layer.remove(); _bl.bar.remove(); } catch (e) {}
+  }
+  function blClosed() {   // the card was closed (closePanel)
+    if (!_bl || _bl.mode === "run") return;
+    if (_bl.back) { _bl.back = false; blRender(); return; }   // Back: the choice goes on
+    if (_bl.mode === "pick") { blPickOver(); ppTakeover.stop(); }
+    _bl = null;
+    dockSync();
+  }
+  // The ticks lie over the page's cards and follow them (scrolling, a new search).
+  function blDraw() {
+    var b = _bl; if (!b || b.mode !== "pick") return;
+    if (!isBotList() || !ppPanelOn() || !ppShown()) { if (UI.card) closePanel(false); else blClosed(); return; }
+    // Ringg lists hundreds of bots: they are looked up a few times a second, and
+    // only the ones on screen get a tick.
+    if (!b.cards || Date.now() - b.cardsAt > 250) {
+      b.cards = blCards(); b.cardsAt = Date.now();
+      if (!b.list) blBar();   // a search changes what "Select all" means
+    }
+    var L = b.layer, lr = L.getBoundingClientRect(), k = lr.width ? L.offsetWidth / lr.width : 1, seen = [];
+    b.cards.forEach(function (c) {
+      var r = c.el.getBoundingClientRect();
+      if (r.width && r.bottom > lr.top && r.top < lr.bottom) seen.push([c, r]);
+    });
+    while (L.children.length > seen.length) L.lastChild.remove();
+    while (L.children.length < seen.length) {
+      var x = el("div", "rs-bl-box"), t = el("div", "rs-bl-tick");
+      t.innerHTML = icPath(IC_D.check, 18, 2.4); x.appendChild(t); L.appendChild(x);
+    }
+    seen.forEach(function (p, i) {
+      var r = p[1], s = L.children[i];
+      s.style.cssText = "left:" + (r.left - lr.left) * k + "px;top:" + (r.top - lr.top) * k + "px;width:" + r.width * k + "px;height:" + r.height * k + "px";
+      s.classList.toggle("rs-bl-row", r.height * k < 100);
+      s.classList.toggle("rs-bl-on", b.sel.has(p[0].id));
+    });
+    // Cut off where the page's own scrolling area ends.
+    var q = seen[0] && seen[0][0].el.parentElement, top = 0, low = 0;
+    while (q && q !== document.body) {
+      if (/auto|scroll/.test(getComputedStyle(q).overflowY)) {
+        var qr = q.getBoundingClientRect(); top = Math.max(0, qr.top - lr.top); low = Math.max(0, lr.bottom - qr.bottom); break;
+      }
+      q = q.parentElement;
+    }
+    L.style.clipPath = top || low ? "inset(" + top * k + "px 0 " + low * k + "px 0)" : "";
+    requestAnimationFrame(blDraw);
+  }
+  // While choosing there is no window (it would lie over the cards), only this bar.
+  function blAll(b) { var c = blCards(); return c.length > 0 && c.every(function (x) { return b.sel.has(x.id); }); }
+  function blBar() {
+    var b = _bl, B = b.bar;
+    if (!B) {
+      B = b.bar = el("div", "rs-bl-bar"); B.setAttribute("role", "region"); B.setAttribute("aria-label", "Export bots");
+      b.say = el("span", "rs-bl-say"); b.say.setAttribute("role", "status");
+      b.all = el("button", "rs-btn rs-btn-ghost"); b.go = el("button", "rs-btn rs-btn-primary"); b.x = el("button", "rs-bl-rm");
+      b.all.type = b.go.type = b.x.type = "button";
+      b.x.title = "Close"; b.x.setAttribute("aria-label", "Close"); b.x.innerHTML = icPath(IC_D.cross, 18, 1.7);
+      b.all.addEventListener("click", function () {
+        if (blAll(b)) b.sel.clear(); else blCards().forEach(function (c) { b.sel.set(c.id, c.name); });
+        blRender();
+      });
+      b.go.addEventListener("click", function () { b.list = true; B.remove(); blRender(); });
+      b.x.addEventListener("click", blClosed);
+      [b.say, b.all, b.go, b.x].forEach(function (e) { B.appendChild(e); });
+    }
+    var n = b.sel.size;
+    var st = n ? blCount(n) + " selected" : "Click the bots to export";
+    if (b.say.textContent !== st) b.say.textContent = st;   // announced only when it changes
+    var at = blAll(b) ? "Clear all" : "Select all";
+    if (b.all.textContent !== at) b.all.textContent = at;
+    if (!b.go.firstChild) b.go.textContent = "Confirm";
+    b.go.disabled = !n;
+    if (!B.isConnected) UI.root.appendChild(B);
+  }
+  function blKeys(e) {
+    if (e.key !== "Escape" || !_bl || _bl.mode !== "pick" || _bl.list) return;
+    e.preventDefault(); e.stopImmediatePropagation(); blClosed();
+  }
+  // ---- the card: the chosen bots, the progress, the report
+  function blCount(n) { return n + (n === 1 ? " bot" : " bots"); }
+  function blBtn(cls, d, text, fn) {
+    var b = el("button", "rs-btn " + cls); b.type = "button"; imFace(b, d, "", text); b.addEventListener("click", fn); return b;
+  }
+  function blRender() {
+    if (_bl.mode === "pick" && !_bl.list) { blBar(); return; }
+    var b = _bl, at = UI.card && currentTab === "export" && panel ? panel.scrollTop : 0, body = freshPanel("Export");
+    var row = el("div", "rs-row rs-im-pair rs-ak-actions");
+    UI.fiveBtn = null;
+    if (b.mode === "pick") {
+      imScope("review", true);
+      body.appendChild(callout("info", null, "Each bot is opened, read and saved as its own Magic Port ZIP. Nothing is changed in them. If Chrome asks about downloading several files, click Allow." + (b.sel.size > 20 ? " This can take " + Math.ceil(b.sel.size / 10) + " minutes or more." : "")));
+      b.sel.forEach(function (name, id) {
+        var l = imLine(IC.doc, name, id, "ok", 0), rm = el("button", "rs-bl-rm");
+        rm.type = "button"; rm.title = "Remove"; rm.setAttribute("aria-label", "Remove " + name); rm.innerHTML = icPath(IC_D.cross, 18, 1.7);
+        rm.addEventListener("click", function () { b.sel.delete(id); blRender(); });
+        l.replaceChild(rm, l.lastChild); body.appendChild(l);
+      });
+      var n = b.sel.size, go = blBtn("rs-btn-primary", IC_D.exp, n ? "Export " + blCount(n) : "Export", blRun);
+      go.disabled = !n;
+      row.appendChild(go);
+      row.appendChild(blBtn("rs-btn-ghost", IC_D.cross, "Back", function () { b.list = false; b.back = true; closePanel(false); }));
+    } else {
+      var ok = b.items.filter(function (i) { return i.state === "ok"; }).length, N = b.items.length, done = b.mode === "done";
+      imScope(done ? "res" : "review", !done);
+      if (done) body.appendChild(callout(ok === N ? "ok" : "warn", ok + " of " + blCount(N) + " exported",
+        (ok ? "The ZIPs are in your Downloads." : "Nothing was saved.") + (b.items.some(function (i) { return i.secret; }) ? " Some contain passwords or keys, so share them carefully." : "")));
+      else body.appendChild(callout("info", null, b.stop ? "Stopping…" : "Keep this tab open and don't click in the page."));
+      b.items.forEach(function (i, x) {
+        body.appendChild(imLine(IC.doc, i.name, i.state === "ok" ? (i.missed ? "saved, but couldn't open: " + i.missed : i.note ? "saved: " + i.note : "saved")
+          : i.state === "bad" ? i.why : i.state === "now" ? "exporting now…" : done ? "not exported" : "waiting",
+          i.state === "ok" ? (i.missed || i.note ? "warn" : "ok") : i.state === "bad" ? "bad" : "skip", done ? x : 0));
+      });
+      if (done) {
+        row.appendChild(blBtn("rs-btn-primary", IC_D.doc, "Select again", function () { closePanel(false); blStart(); }));
+        row.appendChild(blBtn("rs-btn-ghost", IC_D.cross, "Close", function () { closePanel(); }));
+      } else {
+        var st = blBtn("rs-btn-ghost", IC_D.cross, "Stop", function () { b.stop = true; if (_mpCancel) _mpCancel.req = true; blRender(); });
+        st.disabled = !!b.stop; row.appendChild(st);
+      }
+    }
+    footer().appendChild(row);
+    body.scrollTop = at;
+  }
+  // ---- the run
+  function blGo(path) {   // Rezolv only: Ringg's app does not follow an address set from outside
+    if (!isTwoField()) return;
+    history.pushState(null, "", path); window.dispatchEvent(new PopStateEvent("popstate", { state: null })); }
+  async function blHome(home) {
+    if (isBotList() && blCards().length) return true;
+    var there = function () { return isBotList() && blCards().length; };
+    var ls = [].filter.call(document.querySelectorAll("a[href]"), function (a) { return !a.search && a.origin === location.origin && blListPath(a.pathname); });
+    var l = ls.filter(function (a) { return a.closest('nav[aria-label="Breadcrumb"]'); })[0] || ls[0];
+    if (l) { l.click(); if (await blUntil(there, 10000)) return true; }
+    if (!isBotList()) blGo(home);
+    return !!(await blUntil(there, 10000));
+  }
+  // Ringg: the same steps as its Magic Port button (refreshExport): read until two
+  // reads agree, wait for the bot's settings, build the file.
+  async function blRingg(here) {
+    var secs = null, prev;
+    for (var k = 0; k < 3 && !_bl.stop; k++) {
+      prev = secs; secs = await runExclusive(collectSections);
+      if (k && sameSections(prev, secs)) break;
+    }
+    if (_bl.stop) return false;
+    if (!here()) return true;   // blOne says it
+    if (!secs.some(function (s) { return s && String(s.text || "").trim(); })) throw new Error("This bot's prompt is empty on the page, so there's nothing to port.");
+    await blUntil(function () { resetIfNavigated(); askInterceptorForLatest(); var r = buildMagicPortFiles(secs); return r && r.ok; }, 8000);
+    if (_bl.stop) return false;
+    await sleep(700); resetIfNavigated(); askInterceptorForLatest(); await sleep(250);   // the page's later answers too
+    if (!here()) return true;
+    if (!downloadMagicPort(secs)) return false;
+    var cut = secs.filter(function (s) { return s && (s.partial || s.short); }).map(function (s) { return s.title || s.key; });
+    if (cut.length) _mpLast.note = "check " + cut.join(", ") + ": it may be cut off";
+    // A bot under A/B test: the version Ringg opens is the one exported.
+    var V = [].map.call(document.querySelectorAll('[role="tablist"] [role="tab"]'), function (t) {
+      var w = document.createTreeWalker(t, 4), n, a = [];
+      while ((n = w.nextNode())) if (n.data.trim()) a.push(n.data.trim());
+      var p = /^(\d+)\s*%?$/.exec(a[1] || "");
+      return /^V\d+$/.test(a[0] || "") && p ? { v: a[0], pc: +p[1], on: t.getAttribute("aria-selected") === "true" } : null;
+    }).filter(Boolean);
+    var on = V.filter(function (v) { return v.on; })[0], live = V.filter(function (v) { return v.pc > 0 && !v.on; });
+    if (on && live.length) _mpLast.note = (_mpLast.note ? _mpLast.note + "; " : "") + on.v + " saved, but " + live.map(function (v) { return v.v + " takes " + v.pc + "% of calls"; }).join(", ");
+    return true;
+  }
+  async function blOne(it, home, again) {
+    await blHome(home);
+    if (_bl.stop) return;
+    var c = blCards().filter(function (x) { return x.id === it.id; })[0];
+    if (c && c.multi) throw new Error("This is a multi-node bot. Magic Port exports single bots only.");
+    if (!c && !isTwoField()) throw new Error("This bot isn't on the list any more.");
+    if (c) c.link.click(); else blGo("/voicebot/voice-agents/" + it.id);   // not on this page of the list
+    var here = function () { return String(pageBotId() || "").toLowerCase() === it.id; };
+    // The right bot, fully drawn: its id in the address, its name and both prompt fields on the page.
+    var up = await blUntil(function () {
+      if (!here() || blName(nameFromUI()) !== it.name) return false;
+      if (!isTwoField()) return !ringgOffPrompt() && ringgEditorsReady();
+      var g = twoFieldEditors(); return g.fm && g.mp;
+    }, 25000);
+    if (_bl.stop) return;
+    if (!up) throw new Error("The bot's page didn't load.");
+    await sleep(600);
+    resetIfNavigated(); askInterceptorForLatest();
+    _mpErrMsg = null; _mpLast = null;
+    var ok = isTwoField() ? await downloadMagicPortDash2(await runExclusive(collectSections), null) : await blRingg(here);
+    if (ok && !here()) throw new Error("The page was changed during the export. Export this bot again.");
+    if (ok) { it.state = "ok"; it.missed = _mpLast ? _mpLast.missed : ""; it.note = _mpLast && _mpLast.note || ""; it.secret = !!(_mpLast && _mpLast.secret); await sleep(300); }
+    else if (!_bl.stop && !again && /settings yet/.test(_mpErrMsg || "")) {
+      // The page showed the bot from its own memory (kept ~30 s): once that is over it asks for it again.
+      await blHome(home);
+      await blUntil(function () { return false; }, 31000);
+      if (!_bl.stop) await blOne(it, home, true);
+    }
+    else if (!_bl.stop) throw new Error(_mpErrMsg || "It couldn't be exported.");
+  }
+  function blKeep(on) { try { if (_bridge && typeof _bridge.send === "function") _bridge.send({ __ns: NS, type: "keep-bots", on: on }); } catch (e) {} }
+  function blShow() { if (UI.card && currentTab === "export") blRender(); }
+  function blMark(b) { try { sessionStorage.setItem(BL_KEY, JSON.stringify({ n: b.items.length, ok: b.items.filter(function (i) { return i.state === "ok"; }).length })); } catch (e) {} }
+  async function blRun() {
+    if (!_bl || _bl.mode !== "pick" || !_bl.sel.size) return;
+    if (!ppLock("export")) { toast(BUSY_MSG, null, "info"); return; }
+    blPickOver();
+    var b = { mode: "run", items: [], stop: false }, home = location.pathname + location.search;
+    _bl.sel.forEach(function (name, id) { b.items.push({ id: id, name: name, state: "" }); });
+    _bl = b;
+    blKeep(true);   // the page's settings of every listed bot, until the last one is exported
+    try {
+      for (var i = 0; i < b.items.length && !b.stop; i++) {
+        var it = b.items[i];
+        it.state = "now"; blMark(b);
+        ppTakeover.lock("export", "Exporting bot " + (i + 1) + " of " + b.items.length);
+        blShow();
+        try { await blOne(it, home); } catch (e) { it.state = "bad"; it.why = String((e && e.message) || e); }
+        if (it.state === "now") it.state = "";
+      }
+      blMark(b);
+      blKeep(false);
+      b.back = true; b.stop = false;
+      await blHome(home);
+    } catch (e) {}
+    finally {
+      _mpErrMsg = null; _lastDl = null; blKeep(false);
+      try { sessionStorage.removeItem(BL_KEY); } catch (e) {}
+      b.mode = "done"; ppUnlock("export"); blRender(); dockSync();
+    }
+  }
+  // The page was reloaded in the middle of a run: say how far it came.
+  function blInterrupted() {
+    try {
+      var j = JSON.parse(sessionStorage.getItem(BL_KEY) || "null"); sessionStorage.removeItem(BL_KEY);
+      if (j) toast("The page was reloaded during the export. " + j.ok + " of " + blCount(j.n) + " were exported. Export the rest again from the list.", null, "error");
+    } catch (e) {}
+  }
+
 
   // ---- boot ---------------------------------------------------------------
   try { mpDash2Hosts(); } catch (e) {}   // read the manifest now: an orphaned script can't later
@@ -10301,7 +10808,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
     if (_mpRun || _akBusy || ppBusy()) { _swAfterTask = true; _swWait = setTimeout(ppApplySwitches, 1000); return; }
     // A task just finished under a switch that is now off: leave its report on
     // screen and apply the change once the person closes the panel.
-    if (_swAfterTask && UI.card && !(ppPanelOn() && ppInApp())) { _swWait = setTimeout(ppApplySwitches, 1000); return; }
+    if (_swAfterTask && UI.card && !(ppPanelOn() && ppShown())) { _swWait = setTimeout(ppApplySwitches, 1000); return; }
     _swAfterTask = false;
     // Rebuild the panel only when what it shows changed (main / Main Prompt /
     // Magic Port); Post Call Analysis or Call recording leave an open panel alone.
@@ -10310,7 +10817,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
     _swLast = now;
     // An open Import report / review stays as it is (the tabs update the next
     // time the panel is drawn); Export and Find redraw, or close when all off.
-    var keepOpen = UI.card && ppPanelOn() && ppInApp() && currentTab !== "export" && !(currentTab === "find" && !ppOn("prompt"));
+    var keepOpen = UI.card && ppPanelOn() && ppShown() && currentTab !== "export" && !(currentTab === "find" && !ppOn("prompt"));
     if (panelChanged && keepOpen) {   // just drop a Find tab whose tool went off
       dockSync();
     }
@@ -10319,7 +10826,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
       var wasOpen = !!UI.card;
       if (wasOpen) closePanel();
       ppAppCheck();
-      if (wasOpen && ppPanelOn() && ppInApp()) openPanel();
+      if (wasOpen && ppPanelOn() && ppShown()) dockOpen(isClient() ? "import" : "export");
     }
     akEnsureButtons();
     dockSync();
@@ -10329,6 +10836,7 @@ button.rs-undo{font-size:inherit;line-height:inherit;font-family:inherit}
   // report waits to be read. (Asked only while another copy waits, or once the
   // main switch went off here.)
   function ppReportOpen() {   // on screen: an import / keys / Magic Port report, or how a replace ended
+    if (_bl) return true;
     if (!UI.card) return false;
     if (currentTab === "import") return !!UI.card.querySelector(".rs-donehead");
     var r = currentTab === "find" && UI.card.querySelector(".rs-fr-result");
